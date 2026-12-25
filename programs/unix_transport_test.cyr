@@ -179,7 +179,9 @@ fn present_all_or_nothing(sfd, path) {
     ck("present: grow, create fails, last frame kept", buf_holds(held, pix, nbytes), 0);
     vacate_next(base);
 
-    # --- 6. The grow succeeds: ATTACH names a new buffer at the new size, and the old one is freed.
+    # --- 6. The grow succeeds: ATTACH names a new buffer at the new size, and the old one is freed by
+    # the first idle poll after the compositor has taken every record. (Until 0.9.2 the present itself
+    # freed it, too early; `resize_test.cyr` is about when it goes.)
     ck("present: grow, rc", setu_client_present(c, pix2, w2, h), 0);
     next_rec(pfd, m);
     ck("present: grow, rec kind", setu_msg_kind(m), SETU_ATTACH);
@@ -191,6 +193,8 @@ fn present_all_or_nothing(sfd, path) {
     ck("present: grow, nothing after", next_rec(pfd, m), 0 - 1);
     ck("present: grow, new buffer held", load64(c + SETU_C_BUFID), grown);
     ck("present: grow, new buffer holds the frame", buf_holds(grown, pix2, nbytes2), 0);
+    ck("present: grow, old buffer not freed yet", buf_holds(held, pix, nbytes), 0);
+    ck("present: grow, then an idle poll", setu_client_poll_input(c, m), 0);
     ck("present: grow, old buffer freed", buf_holds(held, pix, nbytes), 0 - 1);
 
     # --- 7. A grow whose replacement cannot be written. Its pixels are a PROT_NONE page, so the create
@@ -395,6 +399,7 @@ fn main(): i64 {
     sys_close(afd);
     sys_close(cfd);
     sys_close(sfd);
+    sys_unlinkat(AT_FDCWD, path, 0);
 
     if (fails != 0) { sys_write(1, "unix_transport_test: FAILED\n", 28); return 1; }
     var ok = "unix_transport_test: PASS (AF_UNIX SOCK_SEQPACKET: connect/accept,\n";

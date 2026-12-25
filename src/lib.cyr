@@ -14,8 +14,7 @@
 # which frames its end with the same primitives; on Linux client.cyr also gives
 # it listen/accept, while on agnos nothing is accepted — the compositor mints
 # and endows each client's channel at spawn. Consumed by aethersafha (server)
-# + dhancha (toolkit client) + puka (terminal client) + crab (file-manager
-# client).
+# and by every client that README.md lists under Consumers.
 #
 # AGENT-FREE by construction. No agent / MCP concepts ride this plane —
 # surface introspection and drive-verbs ride a SEPARATE bote/t-ron/daimon

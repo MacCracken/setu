@@ -2,7 +2,7 @@
 # proto.cyr — the display-protocol MESSAGE TYPES + fixed field layouts.
 #
 # setu carries ONLY pixel / input / surface-lifecycle messages between GUI
-# clients (dhancha, puka, crab) and the aethersafha compositor. It is AGENT-FREE by
+# clients and the aethersafha compositor. It is AGENT-FREE by
 # construction: no agent / MCP concepts ride this plane (introspection +
 # drive-verbs ride a SEPARATE bote/t-ron/daimon endpoint, per the native
 # display-protocol design §0/§3). Keeping the display wire agent-free is

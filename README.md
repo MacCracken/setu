@@ -1,6 +1,6 @@
 # setu
 
-Version: 0.9.1
+Version: 0.9.2
 
 **setu** (सेतु — Sanskrit/Hindi: *bridge*) is the pure-Cyrius **native
 display-protocol** for AGNOS — the wire between GUI clients and the
@@ -58,7 +58,7 @@ transport** (`client.cyr`): the persistent connection every app owns
 
 The codec
 stays pure; the client is the **one**
-implementation every client shares (dhancha, puka, crab) — `dhancha` renders
+implementation every client shares ([Consumers](#consumers)) — `dhancha` renders
 widgets → pixels, `puka` renders a cell grid → pixels, and each presents raw
 buffers through it — so the transport has a single definition, not one per
 consumer. The compositor side lives in `aethersafha`. On Linux `client.cyr` also
@@ -112,6 +112,21 @@ aethersafha refuses it. When no shared buffer can be made or written,
 `setu_client_present` returns -45 or -46 and sends nothing. The connection fd
 belongs to `client.cyr`, which holds it from connect (on agnos, from spawn) to
 close.
+
+**A present at a new size** makes a new buffer, sends `ATTACH` and `COMMIT`, and
+only then lets go of the old one. On agnos the old slot is freed at once. On
+Linux the old file stays until the compositor has taken every record sent, so
+that no `COMMIT` still waiting to be read names a buffer that is gone (since
+**0.9.2**; before that, dragging a window's edge could end the client). setu
+looks at the start of a present, again just before its `ATTACH`, and in an idle
+`setu_client_poll_input`. `setu_client_close` frees whatever is left. A client
+that only blocks in `setu_client_recv` keeps its last replaced buffers until it
+presents again.
+
+At most `SETU_OLD_MAX` (32) wait, and they all go together. So -45 answers the
+33rd new size since setu last saw that everything was taken, even if only the
+newest record is still unread. Nothing is sent then, the held buffer stays, and
+presenting again is a clean retry that works once the compositor has caught up.
 
 ## The wire
 
@@ -172,7 +187,7 @@ client's `ATTACH` names, so setu treats whatever sits at a name as untrusted
 
 | Call | Opens with | Then |
 |---|---|---|
-| `setu_buf_create` | `O_CREAT \| O_EXCL \| O_NOFOLLOW \| O_CLOEXEC`, mode 0600 | A name that already exists (a file, a FIFO, a symlink) is skipped, never opened, and the next id is tried, up to `SETU_BUF_CREATE_TRIES` (16). |
+| `setu_buf_create` | `O_CREAT \| O_EXCL \| O_NOFOLLOW \| O_CLOEXEC`, mode 0600 | A name that already exists (a file, a FIFO, a symlink) is skipped, never opened, and the next id is tried, up to `SETU_BUF_CREATE_TRIES` (256). |
 | `setu_buf_write` | `O_NONBLOCK \| O_NOFOLLOW \| O_CLOEXEC` | Anything but a regular file is refused. |
 | `setu_buf_read` | `O_NONBLOCK \| O_NOFOLLOW \| O_CLOEXEC` | Anything but a regular file of at least `size` bytes is refused, before a byte is copied. |
 
@@ -226,9 +241,10 @@ contract: each message constructor (`setu_input_key` …) returns a fresh
     close-on-exec on every socket), `programs/read_deadline_test.cyr` (the
     read deadlines, measured against real peers),
     `programs/buf_safety_test.cyr` (a FIFO, a symlink, a leased file and a
-    stale file at a buffer's name) and `programs/zero_alloc_test.cyr` (the
-    allocator's own count over 10,000 calls of each per-frame function) —
-    further RUN tests.
+    stale file at a buffer's name), `programs/resize_test.cyr` (a replaced
+    buffer outlives every unread `COMMIT` that names it) and
+    `programs/zero_alloc_test.cyr` (the allocator's own count over 10,000
+    calls of each per-frame function) — further RUN tests.
     `programs/reach_test.cyr` makes every transport
     entry point reachable, so an undefined symbol is a build error on
     either target rather than a warning DCE hides.
@@ -256,12 +272,14 @@ message type** with setu.
 
 - **dhancha** — the widget-toolkit client: encodes `CREATE_SURFACE` / `ATTACH` / `COMMIT`,
   decodes `CONFIGURE` + input events into its `DhQueue`.
-- **puka** (terminal) and **crab** (file manager) — clients presenting through
-  the same `client.cyr`.
+- **puka** (terminal), **crab** (file manager), **jalwa** (media player),
+  **thoth** (coding agent) and **cyrius-doom** — clients presenting through the
+  same `client.cyr`. thoth and cyrius-doom carry a copy of `dist/setu.cyr`; the
+  others name a tag in `[deps.setu]`.
 - **aethersafha** — the compositor: decodes client requests into `win_*`
   operations, encodes `CONFIGURE` + input events to the focused client.
 
-All of them link the **same** setu, so the wire has one definition.
+All of them compile setu's own source, so the wire has one definition.
 
 ## Dependencies
 
@@ -270,8 +288,8 @@ All of them link the **same** setu, so the wire has one definition.
   a pure-Cyrius leaf contract. What each module is for:
   [`docs/development/overview.md`](docs/development/overview.md#dependencies).
 
-The toolchain pin is `[package].cyrius` in `cyrius.cyml`, kept matched to the
-dhancha client ([Toolchain](docs/development/overview.md#toolchain)).
+The toolchain pin is `[package].cyrius` in `cyrius.cyml`. It is setu's own and
+follows no consumer's ([Toolchain](docs/development/overview.md#toolchain)).
 
 ## Quick Start
 

@@ -9,7 +9,8 @@
 #
 # What it pins, each duration measured on the same monotonic clock the read uses:
 #   - a silent peer: `setu_read_blk_ms` / `setu_read_msg_ms` give up AT the bound (300 ms, a
-#     frame-sized 20 ms, and 0 = no wait), and `setu_read_timed_out()` says it was the deadline;
+#     frame-sized 20 ms, and 0 = no wait), and `setu_read_timed_out()` says it was the deadline; the
+#     300 ms are slept, not spun (measured on the process's CPU clock);
 #   - a record that arrives late but within the bound is returned, and is not a timeout;
 #   - EOF, a reset, a bad fd and a peer that closes mid-wait are -6 AT ONCE, not at the bound;
 #   - the Linux DEFAULT keeps its unbounded wait: a late record still arrives through `setu_read_blk`,
@@ -100,6 +101,13 @@ fn watchdog_disarm() {
     return 0;
 }
 
+# The CPU time this process has used, in microseconds, or -1.
+fn cpu_us() {
+    var ts[16];
+    if (sys_clock_gettime(2, &ts) != 0) { return 0 - 1; }   # CLOCK_PROCESS_CPUTIME_ID
+    return load64(&ts) * 1000000 + load64(&ts + 8) / 1000;
+}
+
 # One connection: `g_cfd` is the client end (setu_connect), `g_afd` the compositor's (setu_accept).
 var g_cfd = 0 - 1;
 var g_afd = 0 - 1;
@@ -139,9 +147,12 @@ fn t_silent(sfd, path) {
     var buf = alloc(128);
     var m = setu_msg_new();
 
+    var c0 = cpu_us();
+    ck("silent, 300: the CPU clock reads", c0 > 0, 1);
     var t0 = clock_now_ms();
     var r = setu_read_blk_ms(g_afd, buf, 128, 300);
     var el = clock_now_ms() - t0;
+    ck_in("silent, 300: CPU used, us", cpu_us() - c0, 0, 100000);
     ck("silent, 300: -6", r, 0 - 6);
     ck("silent, 300: timed out", setu_read_timed_out(), 1);
     ck_in("silent, 300: gave up at the bound", el, 300, 700);

@@ -5,7 +5,7 @@ description = "setu (सेतु — bridge) — the AGNOS native display proto
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/setu"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "programs/smoke.cyr"
@@ -22,3 +22,7 @@ modules = [
 
 [deps]
 stdlib = ["string", "fmt", "alloc", "io", "vec", "str", "syscalls", "assert", "result", "net", "chrono", "args"]
+
+# `cyrius coverage` counts the RUN programs: setu has no `.tcyr` files.
+[coverage]
+programs = ["programs/*_test.cyr"]

@@ -6,6 +6,101 @@ to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.9.2] - 2026-12-24
+
+### Fixed — dragging a window's edge on Linux ended the client
+
+`setu_client_present` at a new size unlinked the buffer it replaced between its own `ATTACH` and `COMMIT`. If
+the compositor had not yet read the `COMMIT` of the frame before, that `COMMIT` now named a buffer that was
+gone, and aethersafha disconnects a Linux client for it. thoth 0.63.1 found it and works around it by taking a
+new size at most ten times a second.
+
+- **A replaced buffer now stays until the compositor has taken every record the client sent.** setu asks the
+  socket (`ioctl(SIOCOUTQ)`) at the start of a present, again just before its `ATTACH`, and in an idle
+  `setu_client_poll_input`, and only while a replaced buffer waits. `setu_client_close` frees whatever is left. A
+  client that only blocks in `setu_client_recv` keeps its last replaced buffers until it presents again.
+- **At most 32 replaced buffers wait** (`SETU_OLD_MAX`), so one client can hold 33 files in `/dev/shm`. They go
+  all together, when setu finds that every record has been taken. The 33rd new size since it last found that
+  gets -45, even if only the newest records are unread: nothing is made or sent, the held buffer stays, and
+  presenting again once the compositor has caught up works. 0.9.1 answered 0 there.
+- **`setu_buf_create` now skips up to 256 taken names on Linux** (`SETU_BUF_CREATE_TRIES`, was 16). A client that
+  dies without `setu_client_close` can now leave 33 buffers in a row, and a later process with the same pid, as
+  in a container, has to get past them. With 16 its first two presents answered -45. The new limit covers what
+  seven such clients leave, and a create that skips those 231 names took 0.5 ms (best of 200).
+- **A `COMMIT` that cannot be sent (-44) no longer costs the buffer.** The replacement is freed and the held
+  buffer stays, as after a failed `ATTACH`. Until now the old buffer was already gone.
+- On agnos the replaced slot is still freed at once, now after the `COMMIT` instead of before it. There are 16
+  slots for the whole system and no way to ask a channel what was received, and aethersafha counts an
+  unreadable buffer there as an error instead of disconnecting the client.
+- `SETU_C_SZ` grows from 56 to 320 bytes. A client struct built by hand has to be zeroed over `SETU_C_SZ`
+  bytes; `setu_client_connect` does it.
+
+Measured on x86_64 Linux, 0.9.1 on its own pin against this release, three runs of each, with a client that takes
+a new size on every present and a stand-in for the compositor. Presents and serves are started by a fixed clock,
+and the mean interval of each was within 1 % of the stated one in every run:
+
+| Compositor serves every | Client presents every | Surface | `COMMIT`s that named a missing buffer when taken, 0.9.1 | 0.9.2 |
+|---|---|---|---|---|
+| 5 ms | 0.5 ms | 64 to 124 × 64 px | 1,150 to 1,156 of 1,278 | 0 of 1,278 |
+| 5 ms | 2 ms | 64 to 124 × 64 px | 774 to 802 of 1,278 | 0 of 1,278 |
+| 16 ms | 2 ms | 64 to 124 × 64 px | 702 to 705 of 800 | 0 of 800 |
+| 16 ms | 4 ms | 800 to 860 × 800 px | 611 to 630 of 800 | 0 of 800 |
+| 50 ms | 5 ms | 800 to 860 × 800 px | 368 to 379 of 400 | 0 of 400 |
+
+The machine was busy with other work, and some presents started late. No present was answered with -45 in these
+runs. The stand-in reads one buffer a serve, that of the newest `COMMIT` it took, as aethersafha does: with 0.9.1
+that read failed 2 to 71 times in each run, and with 0.9.2 never.
+
+Against aethersafha 0.18.3's own dispatch code, 40 drags of 60 sizes each lost all 40 windows with 0.9.1 and none
+with this release, in each of two runs. No desktop session was run.
+
+A present at the held size, a present at a new size, an idle poll and a read that finds a record cost the same
+as in 0.9.1, within the noise of five runs.
+
+### Changed — cyrius 6.7.18 → 6.7.24
+
+The pin moves to the newest 6.7 release, and `lib/` is re-synced from its snapshot. `dist/setu.deps` lists the
+same 6 leaves, and the wire ABI is unchanged. Every RUN suite passes on x86_64, every program builds for Linux,
+agnos and aarch64 with no compiler warning, and lint, fmt and vet are clean. The suites also pass on aarch64
+under qemu, apart from the signal checks, which are x86_64 only; CI does not run them there. The agnos arm is
+built and was not run.
+
+- **Syscall numbers written out in `src/` are gone.** The Linux read waits in the stdlib's `fd_wait_ready`
+  instead of a pollfd and a raw `syscall(7, …)`, and `buf.cyr` calls `sys_getpid`, `sys_ftruncate` and
+  `sys_unlink`. `SETU_POLL_SLICE_MS`, which only that read used, is removed. `SETU_POLLIN` stays, because
+  aethersafha polls several clients in one call with it.
+- **`src/` may use 6.7 syntax.** It was held to 6.6 while dhancha, puka and crab were on 6.6.6. No published
+  consumer is below 6.7.18 any more. `README.md` still said that the pin follows dhancha's, which has not been
+  so since 0.8.14.
+- The DCE smoke build shrank from 17,640 to 8,712 B.
+- aethersafha 0.18.3 and thoth 0.63.2 (6.7.24) and dhancha 0.12.0, puka 0.7.3, crab 0.11.4, jalwa 1.5.2 and
+  cyrius-doom 0.37.0 (6.7.18) each build their manifest entry for Linux and agnos on their own pins against
+  this bundle, in scratch copies. aethersafha's five suites that drive setu pass against it.
+
+### Added — tests
+
+- `programs/resize_test.cyr` plays both ends of a connection in one process, so it decides which records have
+  been taken when the client presents its next size, and checks the size and bytes of every buffer that a
+  `COMMIT` names. For records taken while a present makes its buffer, the compositor is a second process. The
+  test also presents past the names that seven crashed clients leave. It does not build against 0.9.1's `src/`,
+  which lacks the names of the new list. With only those names and the larger `SETU_C_SZ` added there, it builds
+  and fails, 34 times on a `COMMIT` whose buffer is gone.
+- `read_deadline_test` also checks that the 300 ms wait on a silent peer is slept and not spun, on the process's
+  CPU clock.
+- `buf_safety_test` makes its FIFOs with the stdlib's `sys_mknodat`, so its FIFO checks now run on aarch64 too.
+  It used to issue the x86_64 number itself and skip them there.
+- `[coverage] programs` in `cyrius.cyml` lets `cyrius coverage` count the RUN programs: they name 58 of 78
+  functions, where it read 0 of 76 before.
+
+### Changed — CI and docs
+
+- Both workflows download cyrius's `install.sh` first and then run it. In `curl … | sh` a failed download is an
+  empty script, which succeeds, and the job would stop a step later at `cyrius: not found`.
+- `README.md` names all seven consumers: jalwa, thoth and cyrius-doom were missing. The comments in `src/` that
+  listed three of them point there.
+
+---
+
 ## [0.9.1] - 2026-11-06
 
 ### Fixed — `setu_connect`'s two agnos refusal lines lost their newline

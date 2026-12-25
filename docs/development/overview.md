@@ -36,8 +36,43 @@ shares, so the wire and its framing each have a single definition.
 | `src/error.cyr` | `SetuErr` — the shared error vocabulary (`SETU_OK` / `_ERR_OOM` / `_ERR_BADMSG` / `_ERR_SHORT` / `_ERR_UNSUPPORTED` / `_ERR_OTHER`). |
 | `src/proto.cyr` | `SetuMsgKind`, the `SetuMsg` record `{ kind, argc, args[8] }`, per-kind constructors, the expected-argc table, validation. |
 | `src/codec.cyr` | `setu_encode` / `setu_decode` / `setu_encoded_len` + the LE i64 byte marshalling. Pure, allocation-light, bounds-checked. |
-| `src/buf.cyr` | The shared-buffer present path: pixels travel out-of-band, keyed by an integer id (agnos kernel shm; a `/dev/shm` file on Linux). On Linux the name is untrusted ground (0.8.13): the create is `O_EXCL` and skips a name that exists, and the reopens are `O_NONBLOCK \| O_NOFOLLOW` and accept only a regular file, judged on the descriptor they opened. |
-| `src/client.cyr` | The reference transport every client uses: the `#97` channel band on agnos (the compositor endows the channel at spawn), AF_UNIX `SOCK_SEQPACKET` on Linux, where it also provides the listen / accept side. Every read that waits takes a deadline (`setu_read_blk_ms` / `setu_read_msg_ms`; the defaults are 8 s on agnos and none on Linux), and every socket it opens on Linux is close-on-exec. |
+| `src/buf.cyr` | The shared-buffer present path: pixels travel out-of-band, keyed by an integer id (agnos kernel shm; a `/dev/shm` file on Linux). On Linux the name is untrusted ground (0.8.13): the create is `O_EXCL` and skips a name that exists, and the reopens are `O_NONBLOCK \| O_NOFOLLOW` and accept only a regular file, judged on the descriptor they opened. When a buffer goes is `client.cyr`'s business. |
+| `src/client.cyr` | The reference transport every client uses: the `#97` channel band on agnos (the compositor endows the channel at spawn), AF_UNIX `SOCK_SEQPACKET` on Linux, where it also provides the listen / accept side. Every read that waits takes a deadline (`setu_read_blk_ms` / `setu_read_msg_ms`; the defaults are 8 s on agnos and none on Linux), and every socket it opens on Linux is close-on-exec. The `SetuClient` handle holds one shared buffer; on Linux a buffer that a resize replaced also stays until the compositor has taken every record sent (0.9.2, below). |
+
+### A resize and the buffer it replaces
+
+A `COMMIT` tells the compositor to open the buffer that the last `ATTACH`
+named. It may do so long after the client sent it, so a buffer may go only when
+no unread `COMMIT` can name it. `setu_client_present` therefore sends `ATTACH`
+and `COMMIT` for the new buffer first, and if either cannot be sent it frees the
+new buffer and keeps the old one.
+
+On Linux the replaced buffer then goes on a list in the client's handle.
+Nothing on the wire says that a record was taken, so setu asks the socket:
+`ioctl(SIOCOUTQ)` answers 0 once the other end has received every record. Each
+present asks at its start and again just before its `ATTACH`, and each idle
+`setu_client_poll_input` asks too, but only while the list holds something. A 0
+frees the whole list. The second question is there because making and filling
+the buffer is most of a present: a compositor that reads in that time has taken
+everything, and the next present would find a `COMMIT` unread again.
+
+The list holds `SETU_OLD_MAX` (32) buffers, as many as the resizing presents in
+the 64 records aethersafha takes in one frame. It empties only on a 0, so it
+counts the new sizes since the last 0 and not the unread records: a client that
+outruns its compositor can fill it even when few records wait each time setu asks.
+When it is full a resize answers -45 and sends nothing, and the client gets its
+size by asking again once the compositor has caught up. Freeing the oldest
+instead could take away the buffer the compositor opens next.
+
+A client that dies without `setu_client_close` leaves its buffers in `/dev/shm`,
+now up to 33 in a row. A later process with the same pid counts its ids from 1
+again, so `setu_buf_create` skips up to `SETU_BUF_CREATE_TRIES` (256) taken
+names in one call, enough for what seven such clients leave.
+
+agnos has no list. A slot is one of 16 for the whole system, a channel cannot be
+asked what was received, and aethersafha counts an unreadable buffer there as an
+error instead of disconnecting the client. The replaced slot is freed as soon as
+the new `COMMIT` is out.
 
 ### Module order
 
@@ -131,9 +166,17 @@ past the agnos default (8 s). It arms a 60 s watchdog, because a regression
 there is a hang rather than a wrong answer. `buf_safety_test` plants a FIFO, a
 symlink, a directory, a leased file, a short file and a stale file at buffer
 names and times each refusal. It arms a 30 s watchdog for the same reason,
-which also removes what it planted. `zero_alloc_test` reads the allocator's own
-count (`alloc_used()`) around 10,000 calls of each per-message and per-frame
-function over a real connection, and requires 0 bytes.
+which also removes what it planted. `resize_test` plays both ends of a
+connection in one process, so it decides which records the compositor has taken
+when the client presents its next size, and checks every buffer's bytes. One
+check has a second process take the records while a present makes its buffer. It
+also presents past the names that seven crashed clients leave.
+`zero_alloc_test` reads the allocator's own count (`alloc_used()`) around 10,000
+calls of each per-message and per-frame function over a real connection, and
+requires 0 bytes.
+
+`cyrius coverage` counts the RUN programs through `[coverage] programs` in
+`cyrius.cyml`. It counts the functions they name, not what runs.
 
 Commit `dist/` exactly as `cyrius distlib` writes it. CI fails if either
 file differs from a fresh regeneration (`cyrius distlib --check`), if the
@@ -150,18 +193,17 @@ stdlib by `cyrius deps` (or `cyrius lib sync --full` locally) and is not
 committed.
 
 ⚠ Until 0.8.13 the pin was kept matched to dhancha, setu's primary consumer.
-Since 0.8.14 it leads its consumers: setu is on 6.7.18, aethersafha on 6.6.11,
-and dhancha, puka and crab on 6.6.6. Each compiles `dist/setu.cyr` from source
-on its own pin, so nothing forces them to move, but setu's CI no longer proves
-the bundle on those compilers. At 0.9.1 all four were built by hand on their
-own pins, for Linux and agnos, through `cyrius deps` with `path = "../setu"`.
+Since 0.8.14 it is setu's own: at 0.9.2 setu is on 6.7.24, and so are aethersafha
+and thoth, while dhancha, puka, crab, jalwa and cyrius-doom are on 6.7.18. Each
+compiles `dist/setu.cyr` from source on its own pin, so nothing forces them to
+move, but setu's CI proves the bundle on its own pin only. At 0.9.2 all seven
+were built by hand on their own pins, for Linux and agnos, against this bundle.
 
-⛔ Until every consumer is on 6.7, `src/` stays in the language all of them
-compile. setu's CI builds on 6.7.18 only, so it cannot see a difference between
-compilers. Most 6.7 syntax fails loudly on an older pin (`true` and `const` were
-measured), but a lone `!` does not: below 6.7.3 the lexer drops it, so `if (!x)`
-compiles as `if (x)`. Measured: the same source exits 3 on 6.6.6 and 6.6.11, and
-7 on 6.7.18. Write `x == 0`.
+`src/` may use what the lowest of those pins compiles, which is 6.7.18. Until
+0.9.1 it was held to 6.6 syntax, because dhancha, puka and crab were on 6.6.6 and
+a lone `!` there compiled `if (!x)` as `if (x)` without a word. No published
+consumer is below 6.7.18 any more (2026-12-24). Newer syntax than the lowest pin
+waits, and so does a stdlib function that only a newer cyrius has.
 
 ### Dependencies
 
@@ -185,9 +227,9 @@ warning does not change distlib's exit status.
 | `fmt` | `fmt_int_buf`: the `/dev/shm/setu-buf-<id>` path (`buf.cyr`, Linux). |
 | `alloc` | `alloc` / `alloc_init`: message records from the constructors, client state, and the one-time buffers of connect, listen, the first poll and the first present. Since 0.8.13 no per-message or per-frame call allocates; their frame buffers are function-local. `zero_alloc_test` reads `alloc_used()`. |
 | `io` | `getenv`: `$SETU_SOCKET` on Linux, `AGNOS_CHAN` on agnos. On agnos `io.cyr` delegates to `args_agnos.cyr`'s `_agnos_getenv` (agnos has no `/proc`), and since cyrius 6.6.6 includes that file itself. |
-| `syscalls` | AF_UNIX `sys_socket` / `sys_connect` / `sys_bind` / `sys_listen` / `sys_accept4` / `sys_recvfrom` / `sys_unlinkat` and `EAGAIN` / `EINTR` (Linux); `sys_open` / `sys_fstat` with the per-arch `O_*` flags (`O_NOFOLLOW` differs between x86_64 and arm64, and is named in the stdlib since cyrius 6.6.4), `STAT_MODE` / `STAT_SIZE` and `EEXIST` for the `/dev/shm` buffers (Linux, 0.8.13); the `sys_chan_*` channel band, `sys_shm_*` buffers and the read-deadline clocks `sys_uptime_us` / `sys_uptime_ms` (agnos); `SYS_WRITE` / `SYS_EXIT`. poll(2) has no wrapper, so the Linux read spells it `syscall(7, …)` as the stdlib does; the aarch64 backend rewrites that to ppoll. |
+| `syscalls` | AF_UNIX `sys_socket` / `sys_connect` / `sys_bind` / `sys_listen` / `sys_accept4` / `sys_recvfrom` / `sys_unlinkat`, `fd_wait_ready` (the poll(2) in which a Linux read waits), `sys_ioctl` (`SIOCOUTQ`) and `EAGAIN` / `EINTR` (Linux); `sys_open` / `sys_fstat` with the per-arch `O_*` flags (`O_NOFOLLOW` differs between x86_64 and arm64, and is named in the stdlib since cyrius 6.6.4), `STAT_MODE` / `STAT_SIZE`, `EEXIST`, `sys_getpid`, `sys_ftruncate` and `sys_unlink` for the `/dev/shm` buffers (Linux, 0.8.13); the `sys_chan_*` channel band, `sys_shm_*` buffers and the read-deadline clocks `sys_uptime_us` / `sys_uptime_ms` (agnos); `SYS_WRITE` / `SYS_EXIT`. |
 | `chrono` | `clock_now_ns`: the monotonic clock behind the Linux read deadline (0.8.12), included from `src/lib.cyr`. `read_deadline_test` also times the reads with `clock_now_ms` and paces its peers with `sleep_ms`; `buf_safety_test` times its refusals with `clock_now_ns` and paces its watchdog with `sleep_ms`. It backed the agnos read-retry sleep until 0.8.2 and was unreferenced from then until 0.8.12. |
-| `args` | `argc()` / `args_init()` in `programs/reach_test.cyr`, `programs/unix_transport_test.cyr`, `programs/read_deadline_test.cyr`, `programs/buf_safety_test.cyr` and `programs/zero_alloc_test.cyr`. Before cyrius 6.6.6 it was also what put `_agnos_getenv` in scope for `io`'s `getenv` on agnos. |
+| `args` | `argc()` / `args_init()` in `programs/reach_test.cyr`, `programs/unix_transport_test.cyr`, `programs/read_deadline_test.cyr`, `programs/buf_safety_test.cyr`, `programs/resize_test.cyr` and `programs/zero_alloc_test.cyr`. Before cyrius 6.6.6 it was also what put `_agnos_getenv` in scope for `io`'s `getenv` on agnos. |
 | `vec`, `str`, `assert`, `result`, `net` | ⚠ Not referenced by setu's own code, and every build is clean with them undeclared (measured at 0.8.10). `vec` and `result` are compiled in regardless, because `fmt` and `io` include them. `net` and `result` served the TCP transport removed in 0.8.4; `vec` / `str` / `assert` date from the scaffold. They stay declared until a deliberate prune. None is in `dist/setu.deps` since cyrius 6.6.18, so a prune no longer changes what consumers are told to declare; for `vec` / `str` / `assert` it still means removing their `src/lib.cyr` includes, or setu's own build keeps compiling them in. |
 
 ## Roadmap
@@ -200,11 +242,20 @@ warning does not change distlib's exit status.
   field or kind (e.g. a format/keysym-space note), appended without
   renumbering, as `SETU_INPUT_PTR_SCROLL` was in 0.8.8.
 
+- **Open — a read on agnos that sleeps.** On agnos `setu_read_blk_ms` spins
+  until its deadline, because `chan_recv` never waits. Since agnos 1.57.18 epoll
+  can watch a channel, and since cyrius 6.7.22 the stdlib's `fd_wait_ready` waits
+  on it there with a time limit and answers -38 on an older kernel. What is left
+  is to call it, keep the spin for -38, and show on agnos that the peer still
+  gets to run and that the one epoll fd it holds for the process is acceptable to
+  every client.
+
 ## Relationship to other repos
 
 - **aethersafha** (compositor) and its clients — **dhancha** (widget toolkit),
-  **puka** (terminal) and **crab** (file manager) — all link setu, so the
-  wire has exactly one definition.
+  **puka** (terminal), **crab** (file manager), **jalwa** (media player),
+  **thoth** and **cyrius-doom** — all compile setu, so the wire has exactly one
+  definition.
 - Design rationale: `agnosticos/docs/development/planning/native-display-protocol.md`
   (§2 = setu scope, §5 = lib intent); `dhancha/docs/development/sovereign-desktop.md`;
   the Wayland-refusal rationale in `agnosticos/docs/design-patterns.md`.

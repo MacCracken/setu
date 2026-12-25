@@ -1,0 +1,438 @@
+# programs/resize_test.cyr — a buffer that a resize replaced outlives every COMMIT that names it (0.9.2).
+#
+# ⛔ WHY THIS EXISTS. A present at a new size makes a new shared buffer. Through 0.9.1 it unlinked the
+# old one between its own ATTACH and COMMIT, while the COMMIT of the frame before could still be unread.
+# A compositor that then took that COMMIT opened a name that was gone; aethersafha disconnects a Linux
+# client for it, so dragging a window's edge ended the client. No other suite looks at a buffer that is
+# no longer the held one while its COMMIT waits.
+#
+# ⭐ THE ORACLE IS WHAT A COMPOSITOR WOULD READ. The test plays both ends in one process, so it decides
+# exactly which records have been taken when the client presents, and there is no race to lose. Only
+# `taken_during_a_present` needs a second process, and the two wait for each other. Each frame's pixels
+# depend on its number, so a buffer is checked by its size AND its bytes, not by its being there.
+# ⭐ It also holds what waiting buffers cost: a client that dies leaves 33 in a row, and a later process
+# with its pid still gets a buffer at its first present.
+# ⚠ Linux only: agnos frees the replaced slot at once, and has no way to ask what was received.
+
+include "src/lib.cyr"
+
+var fails = 0;
+
+fn ck(what, got, want) {
+    if (got != want) {
+        sys_write(1, "resize_test: FAIL ", 18);
+        sys_write(1, what, strlen(what));
+        sys_write(1, " got=", 5); print_num(got);
+        sys_write(1, " want=", 6); print_num(want);
+        sys_write(1, "\n", 1);
+        fails = fails + 1;
+    }
+    return 0;
+}
+
+#ifndef CYRIUS_TARGET_AGNOS
+var H = 4;                 # every frame here is H rows of W0 + its number columns
+var W0 = 8;
+var pix = 0;               # one frame's pixels, room for the widest
+var got = 0;               # what was read back
+var ids = 0;               # buffer id by frame number, taken from the client's handle
+
+# Fill `pix` with frame `k`: byte i is (i * 7 + k * 31 + 1) mod 256. Returns its width.
+fn frame(k) {
+    var n = (W0 + k) * H * 4;
+    var i = 0;
+    while (i < n) { store8(pix + i, (i * 7 + k * 31 + 1) & 255); i = i + 1; }
+    return W0 + k;
+}
+
+# Present frame `k` on `c` and note the buffer it went to. Returns setu_client_present's answer.
+fn present(c, k) {
+    var w = frame(k);
+    var rc = setu_client_present(c, pix, w, H);
+    if (rc == 0) { store64(ids + k * 8, load64(c + SETU_C_BUFID)); }
+    return rc;
+}
+
+# Bytes of buffer `id` that are not frame `k`'s: 0 = exactly that frame, -1 = no such buffer (or one too
+# short for the frame).
+fn differs(id, k) {
+    var n = (W0 + k) * H * 4;
+    if (setu_buf_read(id, got, n) != 0) { return 0 - 1; }
+    var miss = 0;
+    var i = 0;
+    while (i < n) {
+        if (load8(got + i) != ((i * 7 + k * 31 + 1) & 255)) { miss = miss + 1; }
+        i = i + 1;
+    }
+    return miss;
+}
+
+# 1 when a file is at buffer `id`'s name.
+fn there(id) {
+    var p[48];
+    setu_buf_path(id, &p);
+    var st[144];
+    if (sys_lstat(&p, &st) == 0) { return 1; }
+    return 0;
+}
+
+# An empty file at buffer `id`'s name. 0, or the open's negative return.
+fn make_at(id) {
+    var p[48];
+    setu_buf_path(id, &p);
+    var fd = sys_open(&p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 384);
+    if (fd < 0) { return fd; }
+    sys_close(fd);
+    return 0;
+}
+
+# How many of the buffers of frames `a` .. `b` are still there.
+fn count_there(a, b) {
+    var n = 0;
+    while (a <= b) { n = n + there(load64(ids + a * 8)); a = a + 1; }
+    return n;
+}
+
+# Take one record from the compositor's end, without waiting. Returns its kind, 0 when none waits.
+fn take(fd, m) {
+    if (setu_poll_input(fd, m) != 1) { return 0; }
+    return setu_msg_kind(m);
+}
+
+# Take everything that waits. Returns the number of records.
+fn take_all(fd, m) {
+    var n = 0;
+    while (take(fd, m) != 0) { n = n + 1; }
+    return n;
+}
+
+# Take frame `k`'s two records and check that its buffer is the frame, as a compositor that applies
+# this COMMIT would find it.
+fn take_frame(fd, m, k) {
+    ck("frame: an ATTACH", take(fd, m), SETU_ATTACH);
+    ck("frame: its width", setu_msg_arg(m, 1), W0 + k);
+    ck("frame: its height", setu_msg_arg(m, 2), H);
+    var id = setu_msg_arg(m, 5);
+    ck("frame: its buffer", id, load64(ids + k * 8));
+    ck("frame: a COMMIT", take(fd, m), SETU_COMMIT);
+    ck("frame: the COMMIT's buffer holds the frame", differs(id, k), 0);
+    return 0;
+}
+
+# A connected client whose surface exists and whose frame 0 has been taken. The compositor's end is
+# stored at `pfd_out`. Returns the client, or 0.
+fn open_client(sfd, path, m, pfd_out) {
+    var c = setu_client_connect(path);
+    ck("open: connect", c != 0, 1);
+    if (c == 0) { return 0; }
+    ck("open: no replaced buffer waits", load64(c + SETU_C_OLDN), 0);
+    var pfd = setu_accept(sfd);
+    ck("open: accept", pfd >= 0, 1);
+    if (pfd < 0) { return 0; }
+    store64(pfd_out, pfd);
+    ck("open: queue the reply", setu_send(pfd, setu_surface_created(77)) > 0, 1);
+    ck("open: frame 0", present(c, 0), 0);
+    ck("open: CREATE_SURFACE", take(pfd, m), SETU_CREATE_SURFACE);
+    take_frame(pfd, m, 0);
+    return c;
+}
+
+# --- as many sizes as may wait, none of them read -----------------------------
+fn unread_frames_keep_their_buffers(sfd, path, m) {
+    var pfd = 0;
+    var c = open_client(sfd, path, m, &pfd);
+    if (c == 0) { return 0; }
+
+    # Frame 0 has been taken, so frame 1 replaces a buffer nobody will open again; it is on the list all
+    # the same, until a call that finds everything taken. Frames 1 .. 32 replace 32 buffers.
+    var k = 1;
+    while (k <= 32) {
+        ck("unread: present", present(c, k), 0);
+        k = k + 1;
+    }
+    ck("unread: every buffer is there", count_there(0, 32), 33);
+    ck("unread: the bound is what this test is written for", SETU_OLD_MAX, 32);
+    ck("unread: the handle has room for them", SETU_C_SZ >= SETU_C_OLD + 32 * 8, 1);
+
+    # One more size is refused, before anything is made or sent, and the held buffer stands.
+    var made = _setu_buf_counter;
+    ck("bound: refused", present(c, 33), 0 - 45);
+    ck("bound: no buffer made", _setu_buf_counter, made);
+    ck("bound: the held buffer stands", load64(c + SETU_C_BUFID), load64(ids + 32 * 8));
+    ck("bound: at its size", load64(c + SETU_C_BUFSZ), (W0 + 32) * H * 4);
+    ck("bound: nothing freed", count_there(0, 32), 33);
+    # The held size needs no new buffer, so it still goes out.
+    ck("bound: the held size is not refused", present(c, 32), 0);
+
+    # The compositor reads them all, in order: every COMMIT finds its own frame.
+    k = 1;
+    while (k <= 32) { take_frame(pfd, m, k); k = k + 1; }
+    # All but the last COMMIT taken is not all: nothing may go yet, and the bound still holds.
+    ck("last: its ATTACH", take(pfd, m), SETU_ATTACH);
+    ck("last: refused while its COMMIT waits", present(c, 33), 0 - 45);
+    ck("last: nothing freed", count_there(0, 32), 33);
+    ck("last: its COMMIT", take(pfd, m), SETU_COMMIT);
+    ck("last: the refusals sent nothing", take(pfd, m), 0);
+
+    # Everything taken: the same resize goes through, and frees the 32.
+    ck("taken: the resize goes through", present(c, 33), 0);
+    ck("taken: the replaced buffers are gone", count_there(0, 31), 0);
+    ck("taken: the one just replaced is not", there(load64(ids + 32 * 8)), 1);
+    take_frame(pfd, m, 33);
+
+    # setu_client_close leaves nothing behind, the waiting one included.
+    ck("close: one waits", load64(c + SETU_C_OLDN), 1);
+    setu_client_close(c);
+    ck("close: every buffer is gone", count_there(0, 33), 0);
+    sys_close(pfd);
+    return 0;
+}
+
+# --- a COMMIT that was taken, and its buffer not opened yet -------------------
+# The compositor takes frame 1's COMMIT, and is still to open its buffer while the client presents two
+# more sizes. Holding a replaced buffer for one present would free it at the second.
+fn taken_and_not_yet_opened(sfd, path, m) {
+    var pfd = 0;
+    var c = open_client(sfd, path, m, &pfd);
+    if (c == 0) { return 0; }
+    ck("late: frame 1", present(c, 1), 0);
+    ck("late: its ATTACH", take(pfd, m), SETU_ATTACH);
+    ck("late: its COMMIT", take(pfd, m), SETU_COMMIT);
+    ck("late: frame 2", present(c, 2), 0);
+    ck("late: frame 1 after one more size", differs(load64(ids + 8), 1), 0);
+    ck("late: frame 3", present(c, 3), 0);
+    ck("late: frame 1 after two", differs(load64(ids + 8), 1), 0);
+    take_frame(pfd, m, 2);
+    take_frame(pfd, m, 3);
+    setu_client_close(c);
+    sys_close(pfd);
+    return 0;
+}
+
+# --- who gives them back ------------------------------------------------------
+fn idle_and_steady_clients_give_back(sfd, path, m) {
+    var pfd = 0;
+    var c = open_client(sfd, path, m, &pfd);
+    if (c == 0) { return 0; }
+
+    # An idle poll does, once the compositor has taken everything, and not before.
+    ck("idle: frame 1", present(c, 1), 0);
+    ck("idle: a poll, COMMIT unread", setu_client_poll_input(c, m), 0);
+    ck("idle: frame 0's buffer stays", there(load64(ids)), 1);
+    take_frame(pfd, m, 1);
+    ck("idle: a poll, everything taken", setu_client_poll_input(c, m), 0);
+    ck("idle: frame 0's buffer is gone", there(load64(ids)), 0);
+    ck("idle: the held one is not", differs(load64(ids + 8), 1), 0);
+
+    # So does a present at the held size, for a client that draws steadily and never polls.
+    ck("steady: frame 2", present(c, 2), 0);
+    take_frame(pfd, m, 2);
+    ck("steady: frame 1's buffer waits", there(load64(ids + 8)), 1);
+    ck("steady: frame 2 again", present(c, 2), 0);
+    ck("steady: frame 1's buffer is gone", there(load64(ids + 8)), 0);
+    take_frame(pfd, m, 2);
+
+    # Back to an earlier size is a resize like any other: a new buffer, not the old name.
+    ck("shrink: frame 1 again", present(c, 1), 0);
+    take_frame(pfd, m, 1);
+    ck("shrink: frame 2's buffer waits", there(load64(ids + 16)), 1);
+    setu_client_close(c);
+    ck("shrink: closed, all gone", count_there(1, 2), 0);
+    sys_close(pfd);
+    return 0;
+}
+
+# --- a compositor that reads while a present makes its buffer -----------------
+# It has then taken everything until the ATTACH goes out, and the next present would find a COMMIT unread
+# again, so this is where a fast client gets its buffers back. A present waits for the compositor only in
+# the handshake, so the client is made to shake hands again; the compositor is a child here, and takes
+# nothing until the new buffer has a name, which is after the present first asked.
+fn taken_during_a_present(sfd, path, m) {
+    var pfd = 0;
+    var c = open_client(sfd, path, m, &pfd);
+    if (c == 0) { return 0; }
+    var k = 1;
+    while (k <= 3) { ck("during: present", present(c, k), 0); k = k + 1; }
+    ck("during: three wait", load64(c + SETU_C_OLDN), 3);
+    store64(c + SETU_C_SID, 0);
+    var next = sys_getpid() * 100000 + _setu_buf_counter + 1;  # frame 4's buffer
+    var pid = sys_fork();
+    if (pid == 0) {
+        var tries = 0;
+        while (there(next) == 0) {
+            tries = tries + 1;
+            if (tries > 5000) { break; }
+            sleep_ms(1);
+        }
+        var n = 0;
+        if (tries <= 5000) {
+            while (setu_read_msg_ms(pfd, m, 5000) > 0) {
+                n = n + 1;
+                if (setu_msg_kind(m) == SETU_CREATE_SURFACE) { break; }
+            }
+        }
+        setu_send(pfd, setu_surface_created(77));              # always, or the present waits for good
+        syscall(SYS_EXIT, n);
+    }
+    ck("during: the child", pid > 0, 1);
+    ck("during: frame 4", present(c, 4), 0);
+    var st[8];
+    store64(&st, 0);
+    ck("during: the child ends", sys_waitpid(pid, &st, 0), pid);
+    ck("during: it took all seven records", (load32(&st) >> 8) & 255, 7);
+    ck("during: the three are gone", count_there(0, 2), 0);
+    ck("during: only the one just replaced waits", load64(c + SETU_C_OLDN), 1);
+    ck("during: and holds its frame", differs(load64(ids + 24), 3), 0);
+    take_frame(pfd, m, 4);
+    setu_client_close(c);
+    ck("during: closed, all gone", count_there(0, 4), 0);
+    sys_close(pfd);
+    return 0;
+}
+
+# --- a present whose ATTACH or COMMIT cannot be sent --------------------------
+# The socket is filled and the client's end made non-blocking, so a send with no room fails where it
+# would wait. With one record taken there is room for the ATTACH and not for the COMMIT.
+fn unsent_commit_keeps_the_held_buffer(sfd, path, m) {
+    var pfd = 0;
+    var c = open_client(sfd, path, m, &pfd);
+    if (c == 0) { return 0; }
+    var fd = setu_client_fd(c);
+    var saved = fd_set_nonblocking(fd);
+    ck("full: non-blocking", saved >= 0, 1);
+    var filler = setu_attach_buf(77, 1, 1, 4, 1, 1);           # an ATTACH, so every record is one size
+    var filled = 0;
+    while (filled < 100000) {
+        if (setu_send(fd, filler) < 0) { break; }
+        filled = filled + 1;
+    }
+    ck("full: the socket fills", filled < 100000, 1);
+
+    ck("full: no room, the ATTACH fails", present(c, 1), 0 - 42);
+    var tried = sys_getpid() * 100000 + _setu_buf_counter;     # the replacement that present made
+    ck("full: a replacement was made", tried != load64(ids), 1);
+    ck("full: and freed", there(tried), 0);
+
+    ck("full: one record taken", take(pfd, m), SETU_ATTACH);
+    ck("full: room for one, the COMMIT fails", present(c, 1), 0 - 44);
+    tried = tried + 1;
+    ck("full: its replacement was made", sys_getpid() * 100000 + _setu_buf_counter, tried);
+    ck("full: and freed too", there(tried), 0);
+    ck("full: the held buffer stands", load64(c + SETU_C_BUFID), load64(ids));
+    ck("full: at its size", load64(c + SETU_C_BUFSZ), W0 * H * 4);
+    ck("full: with its frame", differs(load64(ids), 0), 0);
+    ck("full: nothing waits", load64(c + SETU_C_OLDN), 0);
+
+    # Once there is room, the same resize goes through.
+    fd_restore_flags(fd, saved);
+    ck("room: the rest taken", take_all(pfd, m), filled);      # one taken above, one more ATTACH sent
+    ck("room: the resize", present(c, 1), 0);
+    take_frame(pfd, m, 1);
+    setu_client_close(c);
+    ck("room: closed, all gone", count_there(0, 1), 0);
+    sys_close(pfd);
+    return 0;
+}
+
+# --- what crashed clients leave at the names a later process will try ----------
+# A client that dies without setu_client_close leaves its held buffer and every waiting one, and a later
+# process with the same pid counts from 1 again, so it finds the first name taken and the ones after it.
+# That process is played by a second client here, with the counter set back.
+fn a_later_process_gets_past_seven_crashed_clients(sfd, path, m) {
+    var pfd = 0;
+    var c = open_client(sfd, path, m, &pfd);
+    if (c == 0) { return 0; }
+    var first = _setu_buf_counter;                             # frame 0 is at this one's name
+    var k = 1;
+    while (k <= 32) { ck("crash: present", present(c, k), 0); k = k + 1; }
+    ck("crash: the most a client can leave, in a row", _setu_buf_counter - first, 32);
+    # Six more like it, as bare names: 7 * 33 = 231 are taken.
+    var id = sys_getpid() * 100000 + first;
+    k = 33;
+    while (k < 231) {
+        ck("crash: a buffer of an earlier client", make_at(id + k), 0);
+        k = k + 1;
+    }
+
+    _setu_buf_counter = first - 1;
+    var qfd = 0;
+    var d = open_client(sfd, path, m, &qfd);                   # its first present has to succeed
+    if (d != 0) {
+        ck("crash: at the first free name", load64(ids), id + 231);
+        setu_client_close(d);
+        sys_close(qfd);
+    }
+    k = 33;
+    while (k < 231) { setu_buf_close(id + k); k = k + 1; }
+    setu_client_close(c);
+    k = 0;
+    var left = 0;
+    while (k <= 231) { left = left + there(id + k); k = k + 1; }
+    ck("crash: nothing left", left, 0);
+    sys_close(pfd);
+    return 0;
+}
+
+# --- a connection that cannot be asked ----------------------------------------
+# /dev/null takes every record and has no count of them. A replaced buffer then waits for one present.
+fn unaskable_waits_one_present() {
+    var c = alloc(SETU_C_SZ);
+    var i = 0;
+    while (i < SETU_C_SZ) { store8(c + i, 0); i = i + 1; }
+    var fd = sys_open("/dev/null", O_WRONLY | O_CLOEXEC, 0);
+    ck("null: open", fd >= 0, 1);
+    store64(c + SETU_C_FD, fd);
+    store64(c + SETU_C_SID, 77);                               # past the handshake
+    ck("null: frame 0", present(c, 0), 0);
+    ck("null: frame 1", present(c, 1), 0);
+    ck("null: frame 0's buffer waits", there(load64(ids)), 1);
+    ck("null: frame 2", present(c, 2), 0);
+    ck("null: then it is gone", there(load64(ids)), 0);
+    ck("null: frame 1's buffer waits", there(load64(ids + 8)), 1);
+    setu_client_close(c);
+    ck("null: closed, all gone", count_there(0, 2), 0);
+    return 0;
+}
+#endif
+
+fn main(): i64 {
+    alloc_init();
+    #ifdef CYRIUS_TARGET_AGNOS
+    var sk = "resize_test: SKIP (agnos frees a replaced slot at once, and has no AF_UNIX)\n";
+    sys_write(1, sk, strlen(sk));
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var path = "/tmp/setu-resize-test.sock";
+    var sfd = setu_listen(path);
+    if (sfd < 0) { sys_write(1, "resize_test: FAIL listen\n", 25); return 1; }
+    pix = alloc((W0 + 40) * H * 4);
+    got = alloc((W0 + 40) * H * 4);
+    ids = alloc(41 * 8);
+    var m = setu_msg_new();
+
+    unread_frames_keep_their_buffers(sfd, path, m);
+    taken_and_not_yet_opened(sfd, path, m);
+    idle_and_steady_clients_give_back(sfd, path, m);
+    taken_during_a_present(sfd, path, m);
+    unsent_commit_keeps_the_held_buffer(sfd, path, m);
+    a_later_process_gets_past_seven_crashed_clients(sfd, path, m);
+    unaskable_waits_one_present();
+
+    sys_close(sfd);
+    sys_unlinkat(AT_FDCWD, path, 0);
+    if (fails != 0) { sys_write(1, "resize_test: FAILED\n", 20); return 1; }
+    var ok = "resize_test: PASS (32 unread sizes keep their buffers and one more is refused; they go once\n";
+    sys_write(1, ok, strlen(ok));
+    var ok2 = "  every record is taken, by a present, an idle poll or close; a COMMIT that cannot be sent\n";
+    sys_write(1, ok2, strlen(ok2));
+    var ok3 = "  keeps the held buffer; records taken during a present count; what seven crashed clients leave\n";
+    sys_write(1, ok3, strlen(ok3));
+    var ok4 = "  does not stop a present)\n";
+    sys_write(1, ok4, strlen(ok4));
+    return 0;
+    #endif
+}
+
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

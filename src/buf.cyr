@@ -33,7 +33,11 @@ var _setu_buf_counter = 0;
 
 # How many ids setu_buf_create tries on Linux before it gives up. Each try is the next counter value;
 # a name that already exists costs one try and is never opened.
-var SETU_BUF_CREATE_TRIES = 16;
+# ⚠ A process that dies without setu_client_close leaves its buffers behind, up to SETU_OLD_MAX + 1 of
+# them in a row for each client it held (client.cyr, 0.9.2). A later process with the same pid counts
+# from 1 again and has to get past them all in one call, so this bound is what seven such clients
+# leave (231), and more. It was 16 while a client could leave two.
+var SETU_BUF_CREATE_TRIES = 256;
 
 # Build "/dev/shm/setu-buf-<buf_id>\0" into `out` (caller supplies >= 48 bytes).
 fn setu_buf_path(buf_id, out): i64 {
@@ -91,7 +95,7 @@ fn setu_buf_create(size): i64 {
     # or not — under O_EXCL the kernel never follows a final symlink). O_NOFOLLOW says so a second time.
     # ⭐ EEXIST TAKES THE NEXT ID, BOUNDED. The benign case is a file left by a crashed process that had
     # our pid; it is skipped without being opened, never truncated. Any other error is final.
-    var pid = syscall(39);                 # getpid — per-proc uniqueness seed
+    var pid = sys_getpid();                # per-proc uniqueness seed
     var path[48];
     var tries = 0;
     while (tries < SETU_BUF_CREATE_TRIES) {
@@ -100,7 +104,7 @@ fn setu_buf_create(size): i64 {
         setu_buf_path(id, &path);
         var fd = sys_open(&path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 384);   # 0600
         if (fd >= 0) {
-            syscall(77, fd, size);         # ftruncate to size (pre-size)
+            sys_ftruncate(fd, size);       # pre-size
             sys_close(fd);
             return id;
         }
@@ -181,6 +185,6 @@ fn setu_buf_close(buf_id): i64 {
     #ifndef CYRIUS_TARGET_AGNOS
     var path[48];
     setu_buf_path(buf_id, &path);
-    return syscall(87, &path);             # unlink
+    return sys_unlink(&path);
     #endif
 }
