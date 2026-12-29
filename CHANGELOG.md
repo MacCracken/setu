@@ -6,6 +6,23 @@ to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.11.0] - 2026-12-29
+
+### Added — the desktop's theme on the wire
+
+- **`SETU_THEME` (16)**, from the desktop to a surface that asks for it with `SETU_SURF_THEME` (8): the name of the theme that is shown, as
+  [rupa](https://github.com/MacCracken/rupa) has it. Once before `SETU_SURFACE_CREATED`, and again whenever it changes.
+  `setu_theme_into` and `setu_theme_name` are its two ends.
+- **`setu_client_request_theme`**, and **`setu_client_theme`** for the name as it was told last, or `""` from a desktop that has not said.
+- **`setu_client_open`** makes the surface before the first present, so that a program knows the theme before it draws. Without it
+  everything is as it was: the first present makes the surface.
+
+### Compatibility
+- Old and new go together in both directions. An older compositor passes the flag over and never says a theme; an older client never
+  asks, and is never sent one.
+- ⚠ A compositor that takes this version sees kind 16 as a message where it was garbled before. A client has no reason to send one.
+
+
 ## [0.10.0] - 2026-12-28
 
 ### Added — the clipboard on the wire

@@ -175,8 +175,29 @@ fn main(): i64 {
     setu_decode(buf, 64, setu_msg_new());
     setu_clip_bytes(&clip, &back);
     check(memeq(&back, &all, 32), 1);
-    check(SETU_KIND_MAX, SETU_CLIP_TEXT);
     check(streq(setu_kind_name(SETU_CLIP_TEXT), "CLIP_TEXT"), 1);
+
+    # The theme's name: over the wire and back, one that is as long as can be, and one that is too long.
+    var tm = setu_msg_new();
+    var name[33];
+    setu_theme_into(&clip, 42, "shanta-light");
+    setu_encode(&clip, buf, cap);
+    check(setu_decode(buf, 56, tm), 56);
+    check(setu_msg_kind(tm), SETU_THEME);
+    check(setu_msg_argc(tm), 5);
+    check(setu_msg_arg(tm, 0), 42);
+    check(setu_theme_name(tm, &name), 12);
+    check(streq(&name, "shanta-light"), 1);
+    setu_theme_into(&clip, 1, "a-name-of-exactly-32-bytes-long!");
+    check(setu_theme_name(&clip, &name), 32);
+    check(streq(&name, "a-name-of-exactly-32-bytes-long!"), 1);
+    setu_theme_into(&clip, 1, "a-name-of-exactly-32-bytes-long!-and-more");
+    check(setu_theme_name(&clip, &name), 32);
+    check(streq(&name, "a-name-of-exactly-32-bytes-long!"), 1);
+    setu_theme_into(&clip, 1, "");
+    check(setu_theme_name(&clip, &name), 0);
+    check(SETU_KIND_MAX, SETU_THEME);
+    check(streq(setu_kind_name(SETU_THEME), "THEME"), 1);
 
     # ---- report ----
     if (g_fails == 0) {

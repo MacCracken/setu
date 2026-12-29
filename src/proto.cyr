@@ -26,6 +26,7 @@
 #   SETU_CLIP_OFFER      C<->S  id, serial, bytes
 #   SETU_CLIP_ASK        C<->S  id, serial, offset, bytes
 #   SETU_CLIP_TEXT       C<->S  id, place, w0, w1, w2, w3
+#   SETU_THEME           S->C   id, w0, w1, w2, w3
 #
 # NOTE — SETU_ATTACH names a SHARED BUFFER; no fd is passed (there is no SCM_RIGHTS):
 #   On the present path the pixels do not ride the setu wire. The client copies them
@@ -73,12 +74,17 @@ enum SetuMsgKind {
     SETU_CLIP_OFFER = 13;       # C<->S: id, serial, bytes (0 = there is nothing)
     SETU_CLIP_ASK   = 14;       # C<->S: id, serial, offset, bytes
     SETU_CLIP_TEXT  = 15;       # C<->S: id, place (serial << 32 | offset), 32 bytes of text in four words
+    # 0.11.0 — which theme the desktop shows, only to a surface with SETU_SURF_THEME: once BEFORE its
+    # SURFACE_CREATED, so that a program knows it before it draws, and again whenever it changes.
+    # ⛔ BY NAME, NOT BY NUMBER: the names are rupa's ("shanta-light"), a program that does not know one keeps the
+    # theme it has, and nobody has to agree on an order. In the one ahead of SURFACE_CREATED the id is of no use yet.
+    SETU_THEME      = 16;       # S->C:  id, the theme's name: 32 bytes in four words, 0 behind its end
 }
 
 # Lowest / highest valid kind — the codec range-checks against these so an
 # unknown discriminant is rejected before the per-kind argc lookup.
 var SETU_KIND_MIN = 1;
-var SETU_KIND_MAX = 15;
+var SETU_KIND_MAX = 16;
 
 # CREATE_SURFACE `flags` (arg2) bits — a client OR's these into the flags passed to
 # setu_create_surface; the compositor reads them at the handshake and remembers them
@@ -111,6 +117,9 @@ enum SetuSurfaceFlags {
     # ⚠ A compositor that does not know the flag passes it over, and then no SETU_CLIP_OFFER ever comes: that one
     # is how a client learns that there is a clipboard.
     SETU_SURF_CLIPBOARD = 4;
+    # 0.11.0: this program follows the desktop's theme and wants to be told which one it is.
+    # ⚠ A compositor that does not know the flag passes it over, and then no SETU_THEME ever comes.
+    SETU_SURF_THEME = 8;
 }
 
 # The bits of a SETU_INPUT_KEY's last argument, on a surface with SETU_SURF_FULL_KEYS.
@@ -121,6 +130,9 @@ enum SetuKeyState {
 
 # How much of a text one SETU_CLIP_TEXT carries.
 var SETU_CLIP_PIECE = 32;
+
+# The longest name of a theme, in bytes.
+var SETU_THEME_NAME = 32;
 
 # ================================================================
 # SetuMsg struct — the in-memory message representation.
@@ -218,6 +230,7 @@ fn setu_kind_argc(kind): i64 {
     if (kind == SETU_CLIP_OFFER)      { return 3; }  # id, serial, bytes
     if (kind == SETU_CLIP_ASK)        { return 4; }  # id, serial, offset, bytes
     if (kind == SETU_CLIP_TEXT)       { return 6; }  # id, place, four words of text
+    if (kind == SETU_THEME)           { return 5; }  # id, four words of name
     return 0 - 1;                                     # unknown kind sentinel
 }
 
@@ -441,31 +454,57 @@ fn setu_clip_text_into(m, id, serial, offset, text, n): i64 {
     setu_msg_set_arg(m, 0, id);
     setu_msg_set_arg(m, 1, (serial << 32) | (offset & 0xFFFFFFFF));
     if (n > SETU_CLIP_PIECE) { n = SETU_CLIP_PIECE; }
+    return setu__msg_put32(m, 2, text, n);
+}
+
+# Internal: the first `n` of 32 bytes at `text` into the four args from `at` on, and 0 behind them. Word by word and
+# low byte first, as the codec has every word: they arrive as they are in memory.
+fn setu__msg_put32(m, at, text, n): i64 {
     var i = 0;
     while (i < 4) {
-        # Word by word and low byte first, as the codec has every word: the text arrives as it is in memory.
         var w = 0;
         var k = 0;
         while (k < 8) {
             if (i * 8 + k < n) { w = w | (load8(text + i * 8 + k) << (8 * k)); }
             k = k + 1;
         }
-        setu_msg_set_arg(m, 2 + i, w);
+        setu_msg_set_arg(m, at + i, w);
         i = i + 1;
     }
     return m;
+}
+fn setu__msg_get32(m, at, out): i64 {
+    var i = 0;
+    while (i < 32) {
+        store8(out + i, (setu_msg_arg(m, at + i / 8) >> (8 * (i & 7))) & 255);
+        i = i + 1;
+    }
+    return 32;
 }
 
 # @public — what a SETU_CLIP_TEXT says of itself, and its SETU_CLIP_PIECE bytes, to `out`.
 fn setu_clip_serial(m): i64 { return (setu_msg_arg(m, 1) >> 32) & 0xFFFFFFFF; }
 fn setu_clip_offset(m): i64 { return setu_msg_arg(m, 1) & 0xFFFFFFFF; }
-fn setu_clip_bytes(m, out): i64 {
-    var i = 0;
-    while (i < SETU_CLIP_PIECE) {
-        store8(out + i, (setu_msg_arg(m, 2 + i / 8) >> (8 * (i & 7))) & 255);
-        i = i + 1;
-    }
-    return SETU_CLIP_PIECE;
+fn setu_clip_bytes(m, out): i64 { return setu__msg_get32(m, 2, out); }
+
+# @public — which theme the desktop shows, into a message of the caller's (0.11.0). `name` is a string of at most
+# SETU_THEME_NAME bytes; what a longer one has beyond that is left out.
+fn setu_theme_into(m, id, name): i64 {
+    setu__msg_init(m, SETU_THEME);
+    setu_msg_set_arg(m, 0, id);
+    var n = 0;
+    while (n < SETU_THEME_NAME) { if (load8(name + n) == 0) { break; } n = n + 1; }
+    return setu__msg_put32(m, 1, name, n);
+}
+
+# @public — the name in a SETU_THEME, as a string into `out`, which has to have SETU_THEME_NAME + 1 bytes. Returns its
+# length.
+fn setu_theme_name(m, out): i64 {
+    setu__msg_get32(m, 1, out);
+    store8(out + SETU_THEME_NAME, 0);
+    var n = 0;
+    while (load8(out + n) != 0) { n = n + 1; }
+    return n;
 }
 
 # ================================================================
@@ -488,5 +527,6 @@ fn setu_kind_name(kind): i64 {
     if (kind == SETU_CLIP_OFFER)      { return "CLIP_OFFER"; }
     if (kind == SETU_CLIP_ASK)        { return "CLIP_ASK"; }
     if (kind == SETU_CLIP_TEXT)       { return "CLIP_TEXT"; }
+    if (kind == SETU_THEME)           { return "THEME"; }
     return "UNKNOWN";
 }

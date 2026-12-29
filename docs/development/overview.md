@@ -116,6 +116,7 @@ negated `SetuErr`, never a partial message.
 | `SETU_CLIP_OFFER` (13) | C↔S | id, serial, bytes (0 = there is nothing) |
 | `SETU_CLIP_ASK` (14) | C↔S | id, serial, offset, bytes |
 | `SETU_CLIP_TEXT` (15) | C↔S | id, place (serial << 32 \| offset), four words with 32 bytes of text |
+| `SETU_THEME` (16) | S→C | id, four words with the theme's name (32 bytes, 0 behind its end) |
 
 **The clipboard (13 to 15, since 0.10.0)** goes only to and from a surface that was created with
 `SETU_SURF_CLIPBOARD` (4). Who has text offers it; who wants it asks for some of it from an offset on, and
@@ -128,6 +129,12 @@ How much is asked for at once, who may ask, and what is kept is not setu's:
 The flag also asks for Ctrl with C, X, V and A, which arrive as `SETU_INPUT_KEY` with `SETU_KEY_CTRL` (2)
 beside `SETU_KEY_DOWN` (1) in the last argument. A compositor that does not know the flag passes it over and
 never sends an offer, which is how a client learns whether there is a clipboard.
+
+**The theme (16, since 0.11.0)** goes only to a surface that was created with `SETU_SURF_THEME` (8). It names what the
+desktop shows, by the name rupa has for it, and a program that does not know the name keeps the theme it has. It comes once
+ahead of `SETU_SURFACE_CREATED` and again with every change. A program that wants to draw its first frame in that theme makes
+its surface with `setu_client_open`, before it draws, instead of leaving that to the first present. A compositor that does not
+know the flag never sends one, and `setu_client_theme` stays empty.
 
 **`SETU_ATTACH` names a shared buffer; no fd is passed.** The present path
 keeps pixels off the wire, and there is no `SCM_RIGHTS`. `buf_id` (arg5,
@@ -249,7 +256,7 @@ warning does not change distlib's exit status.
 
 ## Roadmap
 
-- **Current.** Full message ABI (12 kinds) + pure codec + RUN tests, the
+- **Current.** Full message ABI (16 kinds) + pure codec + RUN tests, the
   shared-buffer present path, and the reference transport on both targets:
   the `#97` channel band on agnos, AF_UNIX `SOCK_SEQPACKET` on Linux. How it
   got here is in `CHANGELOG.md`.

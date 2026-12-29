@@ -395,6 +395,70 @@ fn clipboard_transport(path): i64 {
     sys_unlinkat(AT_FDCWD, path, 0);
     return 0;
 }
+
+# --- 11. The desktop's theme: known before the first frame, and told again when it changes (0.11.0) ---
+fn theme_transport(path): i64 {
+    sys_unlinkat(AT_FDCWD, path, 0);
+    var sfd = setu_listen(path);
+    var c = setu_client_connect(path);
+    ck("theme: connect", c != 0, 1);
+    if (c == 0) { return 0; }
+    var pfd = setu_accept(sfd);
+    var m = setu_msg_new();
+    var t[80];
+    ck("theme: none until it is told", load8(setu_client_theme(c)), 0);
+    setu_client_request_theme(c);
+    # Told twice before the answer: the last one counts.
+    setu_send(pfd, setu_theme_into(&t, 0, "mudra-dark"));
+    setu_send(pfd, setu_theme_into(&t, 0, "shanta-light"));
+    setu_send(pfd, setu_surface_created(5));
+    ck("theme: open", setu_client_open(c, 8, 8), 5);
+    ck("theme: known before a frame is drawn", streq(setu_client_theme(c), "shanta-light"), 1);
+    ck("theme: opened once", setu_client_open(c, 8, 8), 5);
+    setu_read_msg(pfd, m);
+    ck("theme: create_surface", setu_msg_kind(m), SETU_CREATE_SURFACE);
+    ck("theme: with its flag", setu_msg_arg(m, 2), SETU_SURF_THEME);
+    var pix = alloc(4 * 8 * 8);
+    ck("theme: present", setu_client_present(c, pix, 8, 8), 0);
+    setu_read_msg(pfd, m);
+    ck("theme: the frame is the next thing sent", setu_msg_kind(m), SETU_ATTACH);
+    setu_read_msg(pfd, m);
+    ck("theme: and its commit", setu_msg_kind(m), SETU_COMMIT);
+    setu_send(pfd, setu_theme_into(&t, 5, "mudra-light"));
+    var got = 0;
+    while (got == 0) { got = setu_client_poll_input(c, m); }
+    ck("theme: a change is a message", setu_msg_kind(m), SETU_THEME);
+    ck("theme: and is known", streq(setu_client_theme(c), "mudra-light"), 1);
+    setu_client_close(c);
+    sys_close(pfd);
+
+    # A desktop that says nothing of it: the surface is made, and there is no theme.
+    c = setu_client_connect(path);
+    pfd = setu_accept(sfd);
+    setu_client_request_theme(c);
+    setu_send(pfd, setu_surface_created(6));
+    ck("theme: an older desktop", setu_client_open(c, 8, 8), 6);
+    ck("theme: does not say", load8(setu_client_theme(c)), 0);
+    setu_client_close(c);
+    sys_close(pfd);
+    # One that ends after the theme, and one that answers with something else.
+    c = setu_client_connect(path);
+    pfd = setu_accept(sfd);
+    setu_send(pfd, setu_theme_into(&t, 0, "mudra-dark"));
+    sys_close(pfd);
+    ck("theme: a desktop that is gone", setu_client_open(c, 8, 8) < 0, 1);
+    setu_client_close(c);
+    c = setu_client_connect(path);
+    pfd = setu_accept(sfd);
+    setu_send(pfd, setu_theme_into(&t, 0, "mudra-dark"));
+    setu_send(pfd, setu_close(1));
+    ck("theme: another answer", setu_client_open(c, 8, 8), 0 - 8);
+    setu_client_close(c);
+    sys_close(pfd);
+    sys_close(sfd);
+    sys_unlinkat(AT_FDCWD, path, 0);
+    return 0;
+}
 #endif
 
 fn main(): i64 {
@@ -458,6 +522,7 @@ fn main(): i64 {
     present_all_or_nothing(sfd, path);
     poll_sees_peer_gone(sfd, path);
     clipboard_transport("/tmp/setu-unix-clipboard-test.sock");
+    theme_transport("/tmp/setu-unix-theme-test.sock");
 
     sys_close(afd);
     sys_close(cfd);

@@ -59,6 +59,10 @@ fn touch_transport(): i64 {
     setu_client_request_clipboard(c);
     setu_send_now(setu_client_fd(c), setu_clip_ask_into(setu_msg_new(), 1, 1, 0, 32));
     setu_client_request_premultiplied(c);
+    setu_client_request_theme(c);
+    setu_client_open(c, 1, 1);
+    setu_client_theme(c);
+    setu_send_now(setu_client_fd(c), setu_theme_into(setu_msg_new(), 1, "x"));
     setu_client_present(c, buf, 1, 1);
     setu_client_recv(c, m);
     setu_client_poll_input(c, m);
