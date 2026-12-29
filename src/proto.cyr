@@ -23,6 +23,9 @@
 #   SETU_INPUT_PTR_BTN   S->C   id, button, state
 #   SETU_INPUT_PTR_SCROLL S->C  id, delta (signed; + = up/away)
 #   SETU_INPUT_FOCUS     S->C   id, focused
+#   SETU_CLIP_OFFER      C<->S  id, serial, bytes
+#   SETU_CLIP_ASK        C<->S  id, serial, offset, bytes
+#   SETU_CLIP_TEXT       C<->S  id, place, w0, w1, w2, w3
 #
 # NOTE — SETU_ATTACH names a SHARED BUFFER; no fd is passed (there is no SCM_RIGHTS):
 #   On the present path the pixels do not ride the setu wire. The client copies them
@@ -61,12 +64,21 @@ enum SetuMsgKind {
     # would make `SETU_INPUT_PTR_BTN`'s `button` arg mean two different things and silently turn a
     # scroll into a click on any client that range-checks buttons rather than enumerating them.
     SETU_INPUT_PTR_SCROLL = 12; # S->C:  id, delta (signed; + = up/away)
+    # 0.10.0 — the clipboard, only to and from a surface with SETU_SURF_CLIPBOARD. The same three both ways: who
+    # has text offers it, who wants it asks, and gets some pieces from that offset on. takhti has both ends.
+    # ⛔ THE RECEIVER SETS THE PACE. agnos drops the OLDEST record of a full channel, so a text sent all at once
+    # would push keys and focus changes out of it, and lose its own beginning. So an ask says how much may come, and
+    # a piece says where it belongs, because one can be missing.
+    # ⛔ NOT THROUGH A SHARED BUFFER: any process can read those by their number, and people copy passwords.
+    SETU_CLIP_OFFER = 13;       # C<->S: id, serial, bytes (0 = there is nothing)
+    SETU_CLIP_ASK   = 14;       # C<->S: id, serial, offset, bytes
+    SETU_CLIP_TEXT  = 15;       # C<->S: id, place (serial << 32 | offset), 32 bytes of text in four words
 }
 
 # Lowest / highest valid kind — the codec range-checks against these so an
 # unknown discriminant is rejected before the per-kind argc lookup.
 var SETU_KIND_MIN = 1;
-var SETU_KIND_MAX = 12;
+var SETU_KIND_MAX = 15;
 
 # CREATE_SURFACE `flags` (arg2) bits — a client OR's these into the flags passed to
 # setu_create_surface; the compositor reads them at the handshake and remembers them
@@ -94,7 +106,21 @@ enum SetuSurfaceFlags {
     # (c <= a). Passing straight alpha does not error — it just looks
     # washed out, silently. There is no runtime check anywhere in the
     # stack; sadish's sd_premul() is the sanctioned producer.
+    # 0.10.0: this program uses the clipboard. It is told what there is, and it gets Ctrl with C, X, V and A,
+    # which the compositor otherwise keeps like every chord with Ctrl. Goes with SETU_SURF_FULL_KEYS.
+    # ⚠ A compositor that does not know the flag passes it over, and then no SETU_CLIP_OFFER ever comes: that one
+    # is how a client learns that there is a clipboard.
+    SETU_SURF_CLIPBOARD = 4;
 }
+
+# The bits of a SETU_INPUT_KEY's last argument, on a surface with SETU_SURF_FULL_KEYS.
+enum SetuKeyState {
+    SETU_KEY_DOWN = 1;         # pressed; 0 is let go
+    SETU_KEY_CTRL = 2;         # 0.10.0: Ctrl is held. Only with SETU_SURF_CLIPBOARD, and for its keys
+}
+
+# How much of a text one SETU_CLIP_TEXT carries.
+var SETU_CLIP_PIECE = 32;
 
 # ================================================================
 # SetuMsg struct — the in-memory message representation.
@@ -189,6 +215,9 @@ fn setu_kind_argc(kind): i64 {
     if (kind == SETU_INPUT_PTR_BTN)   { return 3; }  # id, button, state
     if (kind == SETU_INPUT_PTR_SCROLL) { return 2; }  # id, delta
     if (kind == SETU_INPUT_FOCUS)     { return 2; }  # id, focused
+    if (kind == SETU_CLIP_OFFER)      { return 3; }  # id, serial, bytes
+    if (kind == SETU_CLIP_ASK)        { return 4; }  # id, serial, offset, bytes
+    if (kind == SETU_CLIP_TEXT)       { return 6; }  # id, place, four words of text
     return 0 - 1;                                     # unknown kind sentinel
 }
 
@@ -382,6 +411,63 @@ fn setu_input_focus(id, focused): i64 {
     return m;
 }
 
+# ---- the clipboard (0.10.0) ----
+#
+# Into a message of the caller's, SETU_MSG_SIZE bytes: a text is many of them, and the heap takes nothing back.
+
+# @public — `bytes` of text can be had under the number `serial`; with 0 bytes there is none.
+fn setu_clip_offer_into(m, id, serial, bytes): i64 {
+    setu__msg_init(m, SETU_CLIP_OFFER);
+    setu_msg_set_arg(m, 0, id);
+    setu_msg_set_arg(m, 1, serial);
+    setu_msg_set_arg(m, 2, bytes);
+    return m;
+}
+
+# @public — send `bytes` of the text `serial`, from `offset` on.
+fn setu_clip_ask_into(m, id, serial, offset, bytes): i64 {
+    setu__msg_init(m, SETU_CLIP_ASK);
+    setu_msg_set_arg(m, 0, id);
+    setu_msg_set_arg(m, 1, serial);
+    setu_msg_set_arg(m, 2, offset);
+    setu_msg_set_arg(m, 3, bytes);
+    return m;
+}
+
+# @public — the piece of the text `serial` that begins at `offset`: `n` bytes at `text`, at most SETU_CLIP_PIECE.
+# What is behind the text's end is 0.
+fn setu_clip_text_into(m, id, serial, offset, text, n): i64 {
+    setu__msg_init(m, SETU_CLIP_TEXT);
+    setu_msg_set_arg(m, 0, id);
+    setu_msg_set_arg(m, 1, (serial << 32) | (offset & 0xFFFFFFFF));
+    if (n > SETU_CLIP_PIECE) { n = SETU_CLIP_PIECE; }
+    var i = 0;
+    while (i < 4) {
+        # Word by word and low byte first, as the codec has every word: the text arrives as it is in memory.
+        var w = 0;
+        var k = 0;
+        while (k < 8) {
+            if (i * 8 + k < n) { w = w | (load8(text + i * 8 + k) << (8 * k)); }
+            k = k + 1;
+        }
+        setu_msg_set_arg(m, 2 + i, w);
+        i = i + 1;
+    }
+    return m;
+}
+
+# @public — what a SETU_CLIP_TEXT says of itself, and its SETU_CLIP_PIECE bytes, to `out`.
+fn setu_clip_serial(m): i64 { return (setu_msg_arg(m, 1) >> 32) & 0xFFFFFFFF; }
+fn setu_clip_offset(m): i64 { return setu_msg_arg(m, 1) & 0xFFFFFFFF; }
+fn setu_clip_bytes(m, out): i64 {
+    var i = 0;
+    while (i < SETU_CLIP_PIECE) {
+        store8(out + i, (setu_msg_arg(m, 2 + i / 8) >> (8 * (i & 7))) & 255);
+        i = i + 1;
+    }
+    return SETU_CLIP_PIECE;
+}
+
 # ================================================================
 # Kind name lookup — returns a cstring (never null). Diagnostics only.
 # ================================================================
@@ -399,5 +485,8 @@ fn setu_kind_name(kind): i64 {
     if (kind == SETU_INPUT_PTR_BTN)   { return "INPUT_PTR_BTN"; }
     if (kind == SETU_INPUT_PTR_SCROLL) { return "INPUT_PTR_SCROLL"; }
     if (kind == SETU_INPUT_FOCUS)     { return "INPUT_FOCUS"; }
+    if (kind == SETU_CLIP_OFFER)      { return "CLIP_OFFER"; }
+    if (kind == SETU_CLIP_ASK)        { return "CLIP_ASK"; }
+    if (kind == SETU_CLIP_TEXT)       { return "CLIP_TEXT"; }
     return "UNKNOWN";
 }

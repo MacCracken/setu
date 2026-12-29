@@ -6,6 +6,28 @@ to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.10.0] - 2026-12-28
+
+### Added — the clipboard on the wire
+
+Three kinds, both ways, for a surface that asks for them: `SETU_CLIP_OFFER` (13), `SETU_CLIP_ASK` (14) and
+`SETU_CLIP_TEXT` (15), with `setu_clip_offer_into`, `setu_clip_ask_into`, `setu_clip_text_into` and
+`setu_clip_serial`, `setu_clip_offset`, `setu_clip_bytes`. They build into a message of the caller's, because a text is
+many of them and the heap takes nothing back. setu only carries them: [takhti](https://github.com/MacCracken/takhti) is
+what a program and a compositor use.
+
+- **`SETU_SURF_CLIPBOARD` (4)**, set by `setu_client_request_clipboard` together with `SETU_SURF_FULL_KEYS`. It also asks for
+  Ctrl with C, X, V and A. Those arrive with `SETU_KEY_CTRL` (2) beside `SETU_KEY_DOWN` (1), so a client that sets the flag
+  tests the bit and not for 1. Without the flag nothing changes: no new kind arrives and a key is 1 or 0.
+- **`setu_send_now`** sends one message without ever waiting: 1 when it is out, 0 when there is no room, below 0 when the
+  peer is gone, and then without a SIGPIPE.
+
+### Compatibility
+- Old and new go together in both directions. A 0.9 compositor reads one flag bit it does not know and never offers; a
+  0.9 client is never sent one of the new kinds, and would pass it over (`setu__inbuf_take`).
+- ⚠ **A compositor that takes this version has to handle kinds 13 to 15**, also by ignoring them: they decode now, where they
+  were skipped as garbled before.
+
 ## [0.9.2] - 2026-12-24
 
 ### Fixed — dragging a window's edge on Linux ended the client

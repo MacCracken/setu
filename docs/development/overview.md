@@ -113,6 +113,21 @@ negated `SetuErr`, never a partial message.
 | `SETU_INPUT_PTR_BTN` (10) | S→C | id, button, state |
 | `SETU_INPUT_FOCUS` (11) | S→C | id, focused |
 | `SETU_INPUT_PTR_SCROLL` (12) | S→C | id, delta (signed; + = wheel-up) |
+| `SETU_CLIP_OFFER` (13) | C↔S | id, serial, bytes (0 = there is nothing) |
+| `SETU_CLIP_ASK` (14) | C↔S | id, serial, offset, bytes |
+| `SETU_CLIP_TEXT` (15) | C↔S | id, place (serial << 32 \| offset), four words with 32 bytes of text |
+
+**The clipboard (13 to 15, since 0.10.0)** goes only to and from a surface that was created with
+`SETU_SURF_CLIPBOARD` (4). Who has text offers it; who wants it asks for some of it from an offset on, and
+again from where that ends. The receiver sets the pace, because agnos drops the oldest record of a full
+channel: a text sent at once would push keys out of it, and lose its own beginning. A piece says where it
+belongs, because one can be missing. No shared buffer is used, since any process can read those by their number.
+How much is asked for at once, who may ask, and what is kept is not setu's:
+[takhti](https://github.com/MacCracken/takhti) has both ends.
+
+The flag also asks for Ctrl with C, X, V and A, which arrive as `SETU_INPUT_KEY` with `SETU_KEY_CTRL` (2)
+beside `SETU_KEY_DOWN` (1) in the last argument. A compositor that does not know the flag passes it over and
+never sends an offer, which is how a client learns whether there is a clipboard.
 
 **`SETU_ATTACH` names a shared buffer; no fd is passed.** The present path
 keeps pixels off the wire, and there is no `SCM_RIGHTS`. `buf_id` (arg5,

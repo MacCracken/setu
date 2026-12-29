@@ -147,6 +147,37 @@ fn main(): i64 {
     check(setu_input_ptr_scroll(42, 1) != 0, 1);
     check(setu_msg_kind(setu_input_ptr_scroll(42, 1)) == SETU_INPUT_PTR_BTN, 0);
 
+    # ---- (H) the clipboard's three (0.10.0) ----
+    # A record is at most 64 B on both targets, and the widest of these is exactly that.
+    var clip[80];
+    roundtrip(setu_clip_offer_into(&clip, 42, 7, 65536), buf, cap);
+    roundtrip(setu_clip_ask_into(&clip, 42, 7, 4096, 768), buf, cap);
+    var said = "0123456789abcdefghijklmnopqrstuv+behind it";
+    roundtrip(setu_clip_text_into(&clip, 42, 0x7FFFFFFF, 0xFFFFFFE0, said, 32), buf, cap);
+    check(setu_encoded_len(&clip), 64);
+    check(setu_clip_serial(&clip), 0x7FFFFFFF);
+    check(setu_clip_offset(&clip), 0xFFFFFFE0);
+    var back[32];
+    setu_clip_bytes(&clip, &back);
+    check(memeq(&back, said, 32), 1);
+    # What is behind the end is 0, and never what lay behind it in memory.
+    setu_clip_text_into(&clip, 42, 1, 0, said, 5);
+    setu_clip_bytes(&clip, &back);
+    check(memeq(&back, "01234", 5), 1);
+    var z = 5;
+    while (z < 32) { check(load8(&back + z), 0); z = z + 1; }
+    # Every byte comes back as it was, the high bit of a word too.
+    var all[32];
+    z = 0;
+    while (z < 32) { store8(&all + z, 224 + z); z = z + 1; }
+    setu_clip_text_into(&clip, 42, 1, 0, &all, 400);
+    setu_encode(&clip, buf, cap);
+    setu_decode(buf, 64, setu_msg_new());
+    setu_clip_bytes(&clip, &back);
+    check(memeq(&back, &all, 32), 1);
+    check(SETU_KIND_MAX, SETU_CLIP_TEXT);
+    check(streq(setu_kind_name(SETU_CLIP_TEXT), "CLIP_TEXT"), 1);
+
     # ---- report ----
     if (g_fails == 0) {
         var ok = "codec_test: PASS (roundtrip all kinds + reject short/bad-argc/unknown)\n";

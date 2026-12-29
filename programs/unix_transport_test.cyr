@@ -335,6 +335,68 @@ fn fds_close_on_exec(sfd, cfd, afd) {
 }
 #endif
 
+#ifndef CYRIUS_TARGET_AGNOS
+# --- 10. A send that never waits, and the clipboard's flag on the wire (0.10.0) ---
+fn clipboard_transport(path): i64 {
+    sys_unlinkat(AT_FDCWD, path, 0);
+    var sfd = setu_listen(path);
+    var c = setu_client_connect(path);
+    ck("clipboard: connect", c != 0, 1);
+    if (c == 0) { return 0; }
+    var pfd = setu_accept(sfd);
+    var m = setu_msg_new();
+    setu_client_request_clipboard(c);
+    # The reply is there before the question, so one process can play both.
+    setu_send(pfd, setu_surface_created(5));
+    var pix = alloc(4 * 8 * 8);
+    ck("clipboard: present", setu_client_present(c, pix, 8, 8), 0);
+    setu_read_msg(pfd, m);
+    ck("clipboard: create_surface comes first", setu_msg_kind(m), SETU_CREATE_SURFACE);
+    ck("clipboard: with both flags", setu_msg_arg(m, 2), SETU_SURF_FULL_KEYS | SETU_SURF_CLIPBOARD);
+    setu_read_msg(pfd, m);
+    setu_read_msg(pfd, m);
+
+    # A piece of text goes over as it is.
+    var piece[80];
+    setu_clip_text_into(&piece, 5, 3, 64, "for the other program", 21);
+    ck("clipboard: a piece is sent", setu_send_now(pfd, &piece), 1);
+    var got = 0;
+    while (got == 0) { got = setu_client_poll_input(c, m); }
+    ck("clipboard: it is one", setu_msg_kind(m), SETU_CLIP_TEXT);
+    ck("clipboard: of that text", setu_clip_serial(m), 3);
+    ck("clipboard: from there", setu_clip_offset(m), 64);
+    var text[32];
+    setu_clip_bytes(m, &text);
+    ck("clipboard: byte for byte", memeq(&text, "for the other program", 22), 1);
+
+    # A peer that does not read: after some thousand sends at most there is no room, and that is said at once.
+    var sent = 0;
+    var r = 1;
+    var t0 = setu__now_ms();
+    while (r == 1) {
+        r = setu_send_now(pfd, &piece);
+        if (r == 1) { sent = sent + 1; }
+        if (sent > 100000) { r = 0 - 1; }
+    }
+    ck("send_now: no room is 0", r, 0);
+    ck("send_now: after some were taken", sent > 24, 1);
+    ck("send_now: without waiting", setu__now_ms() - t0 < 2000, 1);
+    # Each of those is whole.
+    var whole = 0;
+    while (setu_client_poll_input(c, m) == 1) { if (setu_clip_offset(m) == 64) { whole = whole + 1; } }
+    ck("send_now: what was taken arrives whole", whole, sent);
+    # A peer that is gone is below 0, and this process is still here to say so.
+    setu_client_close(c);
+    ck("send_now: a peer that is gone", setu_send_now(pfd, &piece) < 0, 1);
+    setu_msg_set_kind(m, 99);
+    ck("send_now: no message", setu_send_now(pfd, m) < 0, 1);
+    sys_close(pfd);
+    sys_close(sfd);
+    sys_unlinkat(AT_FDCWD, path, 0);
+    return 0;
+}
+#endif
+
 fn main(): i64 {
     alloc_init();
     #ifdef CYRIUS_TARGET_AGNOS
@@ -395,6 +457,7 @@ fn main(): i64 {
 
     present_all_or_nothing(sfd, path);
     poll_sees_peer_gone(sfd, path);
+    clipboard_transport("/tmp/setu-unix-clipboard-test.sock");
 
     sys_close(afd);
     sys_close(cfd);
