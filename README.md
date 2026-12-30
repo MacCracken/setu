@@ -1,6 +1,6 @@
 # setu
 
-Version: 0.11.0
+Version: 0.12.0
 
 **setu** (सेतु — Sanskrit/Hindi: *bridge*) is the pure-Cyrius **native
 display-protocol** for AGNOS — the wire between GUI clients and the
@@ -92,7 +92,7 @@ compositor `Window` / `W_ID`, the client `DhSurface`, and dhancha's
 | `SETU_ATTACH` | C→S | id, w, h, stride, fmt, buf_id |
 | `SETU_COMMIT` | C→S | id |
 | `SETU_CLOSE` | C↔S | id |
-| `SETU_INPUT_KEY` | S→C | id, keysym, mods |
+| `SETU_INPUT_KEY` | S→C | id, usage, mods: `usage` is a USB HID one of the Keyboard page, and `setu_key_char` says what it types |
 | `SETU_INPUT_PTR_MOVE` | S→C | id, x, y |
 | `SETU_INPUT_PTR_BTN` | S→C | id, button, state |
 | `SETU_INPUT_FOCUS` | S→C | id, focused |
@@ -219,6 +219,7 @@ contract: each message constructor (`setu_input_key` …) returns a fresh
     (`setu_hello` … `setu_input_focus`), the `setu_kind_argc` expected-argc
     table, `setu_msg_validate`, and the `CREATE_SURFACE` flag bits
     (`SETU_SURF_FULL_KEYS`, `SETU_SURF_PREMULTIPLIED`).
+  - `src/keys.cyr` — `setu_key_char`: the character a key types, on a US layout.
   - `src/codec.cyr` — the pure, allocation-light wire codec:
     `setu_encode` (message → bounds-checked frame), `setu_decode`
     (untrusted frame → validated message), `setu_encoded_len`, and the
@@ -244,13 +245,14 @@ contract: each message constructor (`setu_input_key` …) returns a fresh
     stale file at a buffer's name), `programs/resize_test.cyr` (a replaced
     buffer outlives every unread `COMMIT` that names it) and
     `programs/zero_alloc_test.cyr` (the allocator's own count over 10,000
-    calls of each per-frame function) — further RUN tests.
+    calls of each per-frame function) and `programs/keys_test.cyr` (every
+    usage, with and without Shift and Caps Lock) — further RUN tests.
     `programs/reach_test.cyr` makes every transport
     entry point reachable, so an undefined symbol is a build error on
     either target rather than a warning DCE hides.
   - `programs/present_probe.cyr` — a slim reference client.
-- **Next.** setu grows only if the *contract* needs it (e.g. a keysym-space
-  note, a format enum), and only by appending: kind values and arg order
+- **Next.** setu grows only if the *contract* needs it (e.g. which
+  layout a keyboard has, a format enum), and only by appending: kind values and arg order
   are never renumbered, which is how `SETU_INPUT_PTR_SCROLL` arrived in
   0.8.8.
 

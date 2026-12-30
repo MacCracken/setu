@@ -108,7 +108,7 @@ negated `SetuErr`, never a partial message.
 | `SETU_ATTACH` (5) | C→S | id, w, h, stride, fmt, buf_id |
 | `SETU_COMMIT` (6) | C→S | id |
 | `SETU_CLOSE` (7) | C↔S | id |
-| `SETU_INPUT_KEY` (8) | S→C | id, keysym, mods |
+| `SETU_INPUT_KEY` (8) | S→C | id, usage, mods; `setu_key_char` (`src/keys.cyr`, since 0.12.0) says what a usage types |
 | `SETU_INPUT_PTR_MOVE` (9) | S→C | id, x, y |
 | `SETU_INPUT_PTR_BTN` (10) | S→C | id, button, state |
 | `SETU_INPUT_FOCUS` (11) | S→C | id, focused |
@@ -261,7 +261,7 @@ warning does not change distlib's exit status.
   the `#97` channel band on agnos, AF_UNIX `SOCK_SEQPACKET` on Linux. How it
   got here is in `CHANGELOG.md`.
 - **Next — contract-driven.** setu grows only if the *contract* needs a new
-  field or kind (e.g. a format/keysym-space note), appended without
+  field or kind (e.g. a format, or which layout a keyboard has), appended without
   renumbering, as `SETU_INPUT_PTR_SCROLL` was in 0.8.8.
 
 - **Open — a read on agnos that sleeps.** On agnos `setu_read_blk_ms` spins

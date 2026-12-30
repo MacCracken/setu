@@ -15,6 +15,7 @@ output = "build/setu-smoke"
 modules = [
     "src/error.cyr",
     "src/proto.cyr",
+    "src/keys.cyr",
     "src/codec.cyr",
     "src/buf.cyr",
     "src/client.cyr",

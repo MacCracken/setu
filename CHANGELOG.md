@@ -6,6 +6,20 @@ to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.12.0] - 2026-12-29
+
+### Added — what a key types
+
+- **`setu_key_char(usage, shift, caps)`**: the character of a key on a US keyboard, or 0 for one that types none. The wire has always carried the
+  number of a key, and puka, jalwa, thoth, crab and dhancha each had a table of their own from there to a character, crab's without a comma. This is
+  one for all of them, and for the fields of the desktop itself.
+- `programs/keys_test.cyr`: every usage from 0 to 255 and some past both ends, plain, with Shift, with Caps Lock and with both. All 95 characters of a US
+  keyboard are on some key.
+
+### Compatibility
+- Nothing on the wire changes.
+
+
 ## [0.11.0] - 2026-12-29
 
 ### Added — the desktop's theme on the wire

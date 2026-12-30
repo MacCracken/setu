@@ -1,0 +1,82 @@
+# programs/keys_test.cyr — RUN test for setu_key_char: every usage there can be, plain, with Shift, with Caps
+# Lock and with both.
+#
+# What each key types is written out here by its name in the HID Usage Tables, and not as the table in
+# src/keys.cyr is laid out. Exit code = number of failed checks (0 = PASS).
+
+include "src/lib.cyr"
+
+var g_fails = 0;
+var g_said: i64[256];        # what plain | shifted << 8 a usage is said to be, 0 = types nothing
+
+fn check(got, want, what): i64 {
+    if (got == want) { return 0; }
+    g_fails = g_fails + 1;
+    println(what);
+    println_int(got);
+    println_int(want);
+    return 1;
+}
+
+# The key `usage` types the first character of `two`, and the second with Shift.
+fn key(usage, two): i64 {
+    g_said[usage] = load8(two) | (load8(two + 1) << 8);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var letters = "aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ";
+    var i = 0;
+    while (i < 26) { key(0x04 + i, letters + 2 * i); i = i + 1; }
+    key(0x1E, "1!"); key(0x1F, "2@"); key(0x20, "3#"); key(0x21, "4$"); key(0x22, "5%");
+    key(0x23, "6^"); key(0x24, "7&"); key(0x25, "8*"); key(0x26, "9("); key(0x27, "0)");
+    key(0x2C, "  "); key(0x2D, "-_"); key(0x2E, "=+"); key(0x2F, "[{"); key(0x30, "]}");
+    key(0x31, "\\|"); key(0x32, "\\|"); key(0x33, ";:"); key(0x34, "'\""); key(0x35, "`~");
+    key(0x36, ",<"); key(0x37, ".>"); key(0x38, "/?");
+    key(0x54, "//"); key(0x55, "**"); key(0x56, "--"); key(0x57, "++");
+    key(0x59, "11"); key(0x5A, "22"); key(0x5B, "33"); key(0x5C, "44"); key(0x5D, "55");
+    key(0x5E, "66"); key(0x5F, "77"); key(0x60, "88"); key(0x61, "99"); key(0x62, "00"); key(0x63, "..");
+    key(0x64, "\\|"); key(0x67, "==");
+    var typed = 0;
+    var u = 0 - 3;
+    while (u < 300) {
+        var plain = 0;
+        var up = 0;
+        if ((u >= 0) && (u < 256)) { plain = g_said[u] & 0xFF; up = g_said[u] >> 8; }
+        if (plain != 0) { typed = typed + 1; }
+        var letter = (plain >= 97) & (plain <= 122);
+        check(setu_key_char(u, 0, 0), plain, "plain, usage above:");
+        check(setu_key_char(u, 1, 0), up, "with Shift");
+        # Caps Lock is Shift for the letters, and nothing for any other key. With both a letter is small again.
+        var caps = plain;
+        var both = up;
+        if (letter == 1) { caps = up; both = plain; }
+        check(setu_key_char(u, 0, 1), caps, "with Caps Lock");
+        check(setu_key_char(u, 1, 1), both, "with both");
+        check(setu_key_char(u, 2, 0), up, "any number but 0 is held");
+        u = u + 1;
+    }
+    check(typed, 66, "the keys that type something");
+    # Every character that can be typed on a US keyboard is on one of them.
+    var c = 32;
+    while (c < 127) {
+        var on = 0;
+        u = 0;
+        while (u < 256) {
+            if ((setu_key_char(u, 0, 0) == c) || (setu_key_char(u, 1, 0) == c)) { on = 1; }
+            u = u + 1;
+        }
+        check(on, 1, "a character that no key types");
+        c = c + 1;
+    }
+    var h0 = alloc_used();
+    setu_key_char(0x04, 0, 0);
+    check(alloc_used() - h0, 0, "it allocates nothing");
+    if (g_fails == 0) { println("keys_test: PASS"); }
+    if (g_fails > 255) { g_fails = 255; }
+    return g_fails;
+}
+
+var ec = main();
+sys_exit_group(ec);
