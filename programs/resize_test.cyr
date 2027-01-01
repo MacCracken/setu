@@ -12,7 +12,7 @@
 # depend on its number, so a buffer is checked by its size AND its bytes, not by its being there.
 # ⭐ It also holds what waiting buffers cost: a client that dies leaves 33 in a row, and a later process
 # with its pid still gets a buffer at its first present.
-# ⚠ Linux only: agnos frees the replaced slot at once, and has no way to ask what was received.
+# ⚠ Linux only: agnos cannot ask what was received and goes by the clock instead, which is kept_slot_test.cyr's.
 
 include "src/lib.cyr"
 
@@ -398,7 +398,7 @@ fn unaskable_waits_one_present() {
 fn main(): i64 {
     alloc_init();
     #ifdef CYRIUS_TARGET_AGNOS
-    var sk = "resize_test: SKIP (agnos frees a replaced slot at once, and has no AF_UNIX)\n";
+    var sk = "resize_test: SKIP (agnos cannot ask what was received, and has no AF_UNIX)\n";
     sys_write(1, sk, strlen(sk));
     return 0;
     #endif

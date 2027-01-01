@@ -1,0 +1,65 @@
+# programs/both_ends.cyr — a client and the desktop's end of its connection, in one process, on both targets. Included
+# by tell_test.cyr and kept_slot_test.cyr.
+#
+# On Linux it is a socket pair of the kind that setu_connect makes, on agnos a channel of which this process keeps both
+# ends. So these two suites also run on agnos, where a full channel drops records and buffers are slots of the kernel.
+# ⚠ CI only builds them for agnos, because it has no agnos to run them on.
+
+include "src/lib.cyr"
+
+# A client that is connected and has asked for nothing yet, as setu_client_connect leaves one, and at `desk` the
+# desktop's end. 0 when there is no such pair.
+fn both_ends(desk): i64 {
+    var fds[16];
+    store64(&fds, 0);
+    store64(&fds + 8, 0);
+    var c = alloc(SETU_C_SZ);
+    memset(c, 0, SETU_C_SZ);
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (sys_chan_mint(&fds) != 0) { return 0; }
+    store64(c + SETU_C_FD, load64(&fds));
+    store64(desk, load64(&fds + 8));
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (sys_socketpair(SETU_AF_UNIX, SETU_SOCK_SEQPACKET | SETU_SOCK_CLOEXEC, 0, &fds) != 0) { return 0; }
+    store64(c + SETU_C_FD, load32(&fds));
+    store64(desk, load32(&fds + 4));
+    #endif
+    return c;
+}
+
+fn end_close(fd): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return sys_chan_close(fd);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_close(fd);
+    #endif
+}
+
+# Take the next record at the desktop's end, without waiting: its kind as it stands on the wire, also one that nobody
+# knows, and the message at `m` when it is one. 0 when nothing waits, -1 when the client has gone.
+fn next_record(fd, m): i64 {
+    var rec[128];
+    #ifdef CYRIUS_TARGET_AGNOS
+    var r = sys_chan_recv(fd, &rec, 128);
+    if (r == 0 - CH_E_WOULDBLOCK) { return 0; }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var r = sys_recvfrom(fd, &rec, 128, SETU_MSG_DONTWAIT, 0, 0);
+    if (r == 0 - EAGAIN) { return 0; }
+    # -ECONNRESET, a client that closed with something of the desktop's unread: said once, ahead of what it had sent.
+    if (r == 0 - 104) { r = sys_recvfrom(fd, &rec, 128, SETU_MSG_DONTWAIT, 0, 0); }
+    #endif
+    if (r < 16) { return 0 - 1; }
+    setu_msg_set_kind(m, 0);
+    setu_decode(&rec, r, m);
+    return setu_get_i64(&rec, 0);
+}
+
+# Poll until nothing waits, as a client does once a frame.
+fn client_idle(c, m): i64 {
+    var r = 1;
+    while (r == 1) { r = setu_client_poll_input(c, m); }
+    return r;
+}

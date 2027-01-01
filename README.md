@@ -1,6 +1,6 @@
 # setu
 
-Version: 0.12.0
+Version: 0.13.0
 
 **setu** (सेतु — Sanskrit/Hindi: *bridge*) is the pure-Cyrius **native
 display-protocol** for AGNOS — the wire between GUI clients and the
@@ -92,11 +92,24 @@ compositor `Window` / `W_ID`, the client `DhSurface`, and dhancha's
 | `SETU_ATTACH` | C→S | id, w, h, stride, fmt, buf_id |
 | `SETU_COMMIT` | C→S | id |
 | `SETU_CLOSE` | C↔S | id |
-| `SETU_INPUT_KEY` | S→C | id, usage, mods: `usage` is a USB HID one of the Keyboard page, and `setu_key_char` says what it types |
+| `SETU_INPUT_KEY` | S→C | id, usage, state: `usage` is a USB HID one of the Keyboard page, and `setu_key_char` says what it types; `state` is whether it is down and what is held with it |
 | `SETU_INPUT_PTR_MOVE` | S→C | id, x, y |
 | `SETU_INPUT_PTR_BTN` | S→C | id, button, state |
 | `SETU_INPUT_FOCUS` | S→C | id, focused |
 | `SETU_INPUT_PTR_SCROLL` | S→C | id, delta (signed; + = wheel-up) |
+| `SETU_CLIP_OFFER`, `_ASK`, `_TEXT` | C↔S | the clipboard, with `SETU_SURF_CLIPBOARD` |
+| `SETU_THEME` | S→C | id, the theme's name, with `SETU_SURF_THEME` |
+| `SETU_CAPS` | S→C | id, what the desktop can do besides, with `SETU_SURF_CAPS` |
+| `SETU_TITLE` | C→S | id, place, 32 bytes of the window's title |
+| `SETU_CURSOR` | C→S | id, the pointer's shape over the window |
+
+The numbers, and what the last ones mean in full, are in
+[`docs/development/overview.md`](docs/development/overview.md#message-abi-frozen-for-0x).
+**Old and new go together**: a desktop is sent a title or a cursor only after it
+has said in `SETU_CAPS` that it shows them, and it says that only to a client
+that asked. `setu_client_request_caps` asks, `setu_client_can` has the answer,
+and `setu_client_set_title` / `setu_client_set_cursor` send nothing to a desktop
+that did not give one.
 
 **`SETU_ATTACH` and the pixel buffer.** The present path keeps pixels off
 the setu wire, and no fd travels with them: there is no `SCM_RIGHTS`. The
@@ -114,8 +127,9 @@ belongs to `client.cyr`, which holds it from connect (on agnos, from spawn) to
 close.
 
 **A present at a new size** makes a new buffer, sends `ATTACH` and `COMMIT`, and
-only then lets go of the old one. On agnos the old slot is freed at once. On
-Linux the old file stays until the compositor has taken every record sent, so
+only then lets go of the old one. On agnos the old slot stays for 250 ms, because
+the compositor may still be copying it, and a client keeps two of them at most.
+On Linux the old file stays until the compositor has taken every record sent, so
 that no `COMMIT` still waiting to be read names a buffer that is gone (since
 **0.9.2**; before that, dragging a window's edge could end the client). setu
 looks at the start of a present, again just before its `ATTACH`, and in an idle
@@ -127,6 +141,15 @@ At most `SETU_OLD_MAX` (32) wait, and they all go together. So -45 answers the
 33rd new size since setu last saw that everything was taken, even if only the
 newest record is still unread. Nothing is sent then, the held buffer stays, and
 presenting again is a clean retry that works once the compositor has caught up.
+On agnos no size is refused for this: a third old slot takes the place of the
+oldest, and all of them go when the system's 16 are in use. A client that sleeps
+until its connection has something to read asks `setu_client_due` when to get up
+and poll, or it keeps up to two of the 16 while it sleeps. One that would rather
+draw a smaller frame than get -45 asks `setu_client_has_room` first.
+
+**The end of a client.** `setu_client_close` sends `SETU_CLOSE` for its own
+surface first, then frees its buffers and closes the connection. So the desktop
+can tell a program that is done from one that crashed.
 
 ## The wire
 
@@ -214,12 +237,15 @@ contract: each message constructor (`setu_input_key` …) returns a fresh
   - `src/error.cyr` — `SetuErr` model (`SETU_OK` / `_ERR_OOM` /
     `_ERR_BADMSG` / `_ERR_SHORT` / `_ERR_UNSUPPORTED` / `_ERR_OTHER`), a
     16-byte record, and `setu_err_name`.
-  - `src/proto.cyr` — `SetuMsgKind` (the 12 message kinds), the `SetuMsg`
+  - `src/proto.cyr` — `SetuMsgKind` (the 19 message kinds), the `SetuMsg`
     record `{ kind, argc, args[8] }`, per-kind constructors
-    (`setu_hello` … `setu_input_focus`), the `setu_kind_argc` expected-argc
-    table, `setu_msg_validate`, and the `CREATE_SURFACE` flag bits
-    (`SETU_SURF_FULL_KEYS`, `SETU_SURF_PREMULTIPLIED`).
-  - `src/keys.cyr` — `setu_key_char`: the character a key types, on a US layout.
+    (`setu_hello` … `setu_input_focus`, and `setu_clip_offer_into` …
+    `setu_title_into`, which write into a message of the caller's), the
+    `setu_kind_argc` expected-argc table, `setu_msg_validate`, the
+    `CREATE_SURFACE` flag bits (`SETU_SURF_*`), and `setu_title_take`, which
+    puts a title together again.
+  - `src/keys.cyr` — `setu_key_char`: the character a key types, on a US layout;
+    `setu_key_held`: what a key event says is held.
   - `src/codec.cyr` — the pure, allocation-light wire codec:
     `setu_encode` (message → bounds-checked frame), `setu_decode`
     (untrusted frame → validated message), `setu_encoded_len`, and the
@@ -245,8 +271,14 @@ contract: each message constructor (`setu_input_key` …) returns a fresh
     stale file at a buffer's name), `programs/resize_test.cyr` (a replaced
     buffer outlives every unread `COMMIT` that names it) and
     `programs/zero_alloc_test.cyr` (the allocator's own count over 10,000
-    calls of each per-frame function) and `programs/keys_test.cyr` (every
-    usage, with and without Shift and Caps Lock) — further RUN tests.
+    calls of each per-frame function), `programs/keys_test.cyr` (every
+    usage, with and without Shift and Caps Lock, and every way to hold the
+    modifier keys), `programs/title_test.cyr` (a title in pieces: every loss,
+    and whatever a stranger can send), `programs/tell_test.cyr` (what an older
+    and a new desktop are told, a socket that is full, the close) and
+    `programs/kept_slot_test.cyr` (agnos's rule for a replaced slot) — further
+    RUN tests. The last two use both ends of one connection
+    (`programs/both_ends.cyr`) and also run on agnos.
     `programs/reach_test.cyr` makes every transport
     entry point reachable, so an undefined symbol is a build error on
     either target rather than a warning DCE hides.

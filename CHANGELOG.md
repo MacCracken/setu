@@ -6,6 +6,68 @@ to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.13.0] - 2026-12-31
+
+### Added — what a desktop can, keys with Ctrl, titles and the cursor
+
+- **`SETU_CAPS` (17)**, from the desktop to a surface that asks for it with `SETU_SURF_CAPS` (32): what it can do besides, as bits
+  (`SETU_CAP_CHORDS` 1, `SETU_CAP_TITLE` 2, `SETU_CAP_CURSOR` 4), once and ahead of `SETU_SURFACE_CREATED`. `setu_client_request_caps`
+  asks and `setu_client_can` has the answer, 0 from an older desktop.
+- **`SETU_SURF_CHORDS` (16)**, set by `setu_client_request_chords`: every key with Ctrl that the desktop does not keep for itself, and with
+  every key event what is held: `SETU_KEY_CTRL` (2), and new `SETU_KEY_SHIFT` (4), `SETU_KEY_ALT` (8) and `SETU_KEY_SUPER` (16).
+  `setu_key_held` makes those bits from the eight modifier keys.
+- **`SETU_TITLE` (18)**: the window's title, 128 bytes of UTF-8 at most, in pieces of 32, each with a serial, the title's length and its place,
+  because agnos drops the oldest record of a full channel and any piece can be missing. `setu_title_into` and `setu_title_take` are its two
+  ends, and a title comes out whole or not at all.
+- **`SETU_CURSOR` (19)**: the pointer's shape over the window, the arrow, the text cursor, the hand or none.
+- **`setu_client_set_title`** and **`setu_client_set_cursor`** can be called at any time and never wait. What cannot go out yet goes out with
+  the window, or with an idle `setu_client_poll_input`. Nothing is ever sent to a desktop that did not say that it shows it. When the window
+  gets the keyboard, both are sent once more, which repairs one that agnos lost.
+
+### Changed — a client says that it closes
+
+- **`setu_client_close` sends `SETU_CLOSE` for its own surface first**, before its buffers are freed. The desktop can now tell a program that is
+  done from one that crashed. It does not wait: when there is no room the desktop sees the connection end, as before.
+
+### Fixed — on agnos a window could lose its content for a frame while it was resized
+
+A present at a new size freed the old slot right after its `COMMIT`, while the desktop could still be about to copy it in the frame that it
+was drawing. The slot now stays for 250 ms, and the next present or idle poll after that frees it. A client keeps two at most (there are 16 for the
+whole system), and gives them up at once when all 16 are in use, so no size is refused for them.
+
+- **`setu_client_due`** says how many milliseconds until a poll has something to give back. ⚠ A client that sleeps on its connection without a
+  time limit should ask it: until it polls again it keeps up to two slots. On Linux it is always -1.
+- **`setu_client_has_room`** says whether a buffer of some size can be had for the next present. ⚠ A client that finds that out with a
+  `setu_buf_create` of its own, to draw a smaller frame when there is none, should ask this instead: its own kept slots then make room, as
+  they do in a present. Where there is no slot of that size at all, as above 2 MB without a graphics card, they stay.
+
+Measured on a build of agnos 1.59.1 in QEMU (KVM, 4 processors), with aethersafha 0.19.8 drawing on the CPU at 2048 by 2048 (about 170 ms a
+frame) for 15 s and two clients that took a new size again and again. Counted: how often the desktop could not read a buffer while it was drawing.
+
+| New size every | setu 0.12.0 | this version |
+|---|---|---|
+| 200 ms | 13 of 176, 19 of 178, 10 of 176 | 0 of 178, 0 of 176, 0 of 176 |
+| 100 ms | 20 of 174 | 0 of 172 |
+| 50 ms | 22 of 174 | 1 of 176 |
+
+### Compatibility
+- Old and new go together in both directions. A client that asks for none of it is sent none of it, and its `CREATE_SURFACE` is what it was.
+  aethersafha 0.19.8 with a client of this version, on Linux and on agnos, behaves as with one of 0.12.0, and the nine of its
+  suites that were run pass on either.
+- aethersafha up to 0.19.8 takes a client's `SETU_CLOSE` for an error. The window stays with its mark, as it did when the connection ended, and
+  the log line is another one on Linux.
+- ⚠ **A compositor that takes this version sees kinds 17 to 19 as messages** where they were garbled before, and says `SETU_CAPS` itself:
+  moving the tag alone claims nothing.
+- `SETU_C_SZ` grows from 360 to 552 bytes. A client struct built by hand has to be zeroed over `SETU_C_SZ` bytes; `setu_client_connect` does it.
+
+### Added — tests
+
+- `programs/title_test.cyr`, `programs/tell_test.cyr` and `programs/kept_slot_test.cyr`. The last two hold both ends of a connection
+  (`programs/both_ends.cyr`) and run on agnos as well. In QEMU on agnos 1.59.1, with one processor and with four, they passed three times in a
+  row, as did `codec_test`, `keys_test` and `client_test`. Nothing here ran on hardware.
+- CI runs `scripts/check-slots-kept-on-agnos.sh`: the line that switches the rule on for agnos has to be there, and no test that runs on
+  Linux notices when it is not.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added — what a key types

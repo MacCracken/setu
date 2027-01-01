@@ -18,7 +18,7 @@
 #   SETU_ATTACH          C->S   id, w, h, stride, fmt, buf_id   (see NOTE below)
 #   SETU_COMMIT          C->S   id
 #   SETU_CLOSE           C<->S  id
-#   SETU_INPUT_KEY       S->C   id, keysym, mods   (mods = press/release 1/0 on FULL_KEYS)
+#   SETU_INPUT_KEY       S->C   id, usage, state   (state = SetuKeyState bits on FULL_KEYS, else 0)
 #   SETU_INPUT_PTR_MOVE  S->C   id, x, y
 #   SETU_INPUT_PTR_BTN   S->C   id, button, state
 #   SETU_INPUT_PTR_SCROLL S->C  id, delta (signed; + = up/away)
@@ -27,6 +27,9 @@
 #   SETU_CLIP_ASK        C<->S  id, serial, offset, bytes
 #   SETU_CLIP_TEXT       C<->S  id, place, w0, w1, w2, w3
 #   SETU_THEME           S->C   id, w0, w1, w2, w3
+#   SETU_CAPS            S->C   id, can            (can = SetuCap bits)
+#   SETU_TITLE           C->S   id, place, w0, w1, w2, w3
+#   SETU_CURSOR          C->S   id, shape          (shape = a SetuCursor)
 #
 # NOTE — SETU_ATTACH names a SHARED BUFFER; no fd is passed (there is no SCM_RIGHTS):
 #   On the present path the pixels do not ride the setu wire. The client copies them
@@ -52,9 +55,9 @@ enum SetuMsgKind {
     SETU_CONFIGURE       = 4;   # S->C:  id, w, h, state
     SETU_ATTACH          = 5;   # C->S:  id, w, h, stride, fmt, buf_id (shared buffer; 0 = inline)
     SETU_COMMIT          = 6;   # C->S:  id
-    SETU_CLOSE           = 7;   # C<->S: id
-    SETU_INPUT_KEY       = 8;   # S->C:  id, keysym, mods (mods=press/release value 1/0 on
-    #        SETU_SURF_FULL_KEYS surfaces; 0 press-only otherwise)
+    SETU_CLOSE           = 7;   # C<->S: id (from the desktop: end now; from a client, of its own surface: it is done)
+    SETU_INPUT_KEY       = 8;   # S->C:  id, usage, state (SetuKeyState bits on SETU_SURF_FULL_KEYS
+    #        surfaces: 1 press / 0 release, and the held modifiers where they were asked for; 0 press-only otherwise)
     SETU_INPUT_PTR_MOVE  = 9;   # S->C:  id, x, y
     SETU_INPUT_PTR_BTN   = 10;  # S->C:  id, button, state
     SETU_INPUT_FOCUS     = 11;  # S->C:  id, focused
@@ -79,12 +82,21 @@ enum SetuMsgKind {
     # ⛔ BY NAME, NOT BY NUMBER: the names are rupa's ("shanta-light"), a program that does not know one keeps the
     # theme it has, and nobody has to agree on an order. In the one ahead of SURFACE_CREATED the id is of no use yet.
     SETU_THEME      = 16;       # S->C:  id, the theme's name: 32 bytes in four words, 0 behind its end
+    # What the desktop can do besides, only to a surface with SETU_SURF_CAPS: once, BEFORE its SURFACE_CREATED, so
+    # that a program knows it before it sends any of that.
+    # ⛔ A DESKTOP THAT IS NOT ASKED DOES NOT SAY IT: a client that does not know the kind takes it for a wrong answer
+    # to CREATE_SURFACE, and its window never opens.
+    SETU_CAPS       = 17;       # S->C:  id, what it can (SetuCap bits)
+    # The window's title, in pieces, only to a desktop that said SETU_CAP_TITLE. See setu_title_into.
+    SETU_TITLE      = 18;       # C->S:  id, place (serial << 32 | bytes << 16 | at), 32 bytes in four words
+    # The pointer's shape over the window's content, only to a desktop that said SETU_CAP_CURSOR.
+    SETU_CURSOR     = 19;       # C->S:  id, shape (a SetuCursor)
 }
 
 # Lowest / highest valid kind — the codec range-checks against these so an
 # unknown discriminant is rejected before the per-kind argc lookup.
 var SETU_KIND_MIN = 1;
-var SETU_KIND_MAX = 16;
+var SETU_KIND_MAX = 19;
 
 # CREATE_SURFACE `flags` (arg2) bits — a client OR's these into the flags passed to
 # setu_create_surface; the compositor reads them at the handshake and remembers them
@@ -120,16 +132,53 @@ enum SetuSurfaceFlags {
     # 0.11.0: this program follows the desktop's theme and wants to be told which one it is.
     # ⚠ A compositor that does not know the flag passes it over, and then no SETU_THEME ever comes.
     SETU_SURF_THEME = 8;
+    # This program has a use for every key pressed with Ctrl that the desktop does not keep for itself, and for what
+    # is held with a key. Every key event of such a surface then says it: presses, releases, bare keys, and the
+    # modifier keys' own (there the state after them). It includes SETU_SURF_FULL_KEYS, whether that is set or not.
+    # ⚠ A compositor that does not know the flag passes it over. SETU_CAP_CHORDS is how a client learns that one does.
+    SETU_SURF_CHORDS = 16;
+    # This program wants to be told what the desktop can do. A compositor that does not know the flag passes it over
+    # and never says SETU_CAPS, which is the answer: it can do none of it.
+    SETU_SURF_CAPS = 32;
 }
 
 # The bits of a SETU_INPUT_KEY's last argument, on a surface with SETU_SURF_FULL_KEYS.
+# ⚠ Test the bits, never the word for 1. A surface without SETU_SURF_CHORDS gets none of the last three, and
+# SETU_KEY_CTRL only with SETU_SURF_CLIPBOARD, for the clipboard's own keys.
+# Why a key says what is held although the modifier keys come as keys too: a window that gets the keyboard while Shift
+# is held never saw Shift go down, and on agnos a full channel can lose the event.
 enum SetuKeyState {
-    SETU_KEY_DOWN = 1;         # pressed; 0 is let go
-    SETU_KEY_CTRL = 2;         # 0.10.0: Ctrl is held. Only with SETU_SURF_CLIPBOARD, and for its keys
+    SETU_KEY_DOWN  = 1;        # pressed; 0 is let go
+    SETU_KEY_CTRL  = 2;        # 0.10.0: Ctrl is held
+    SETU_KEY_SHIFT = 4;
+    SETU_KEY_ALT   = 8;
+    SETU_KEY_SUPER = 16;
+}
+
+# The bits of SETU_CAPS's second argument.
+# ⛔ THE COMPOSITOR PUTS THIS WORD TOGETHER FROM WHAT IT DOES, and setu has no constant for all of it: with one, a
+# compositor that only moved its setu tag would claim what it does not do.
+# ⚠ A client passes over a bit that it does not know.
+enum SetuCap {
+    SETU_CAP_CHORDS = 1;       # SETU_SURF_CHORDS is honoured
+    SETU_CAP_TITLE  = 2;       # SETU_TITLE is shown
+    SETU_CAP_CURSOR = 4;       # SETU_CURSOR is shown
+}
+
+# The shapes of SETU_CURSOR. A compositor shows the arrow for any number that it does not know.
+enum SetuCursor {
+    SETU_CURSOR_ARROW = 0;
+    SETU_CURSOR_TEXT  = 1;
+    SETU_CURSOR_HAND  = 2;
+    SETU_CURSOR_NONE  = 3;     # no pointer at all
 }
 
 # How much of a text one SETU_CLIP_TEXT carries.
 var SETU_CLIP_PIECE = 32;
+
+# The longest title, in bytes, and how much of it one SETU_TITLE carries.
+var SETU_TITLE_MOST = 128;
+var SETU_TITLE_PIECE = 32;
 
 # The longest name of a theme, in bytes.
 var SETU_THEME_NAME = 32;
@@ -222,7 +271,7 @@ fn setu_kind_argc(kind): i64 {
     if (kind == SETU_ATTACH)          { return 6; }  # id, w, h, stride, fmt, buf_id (0=inline)
     if (kind == SETU_COMMIT)          { return 1; }  # id
     if (kind == SETU_CLOSE)           { return 1; }  # id
-    if (kind == SETU_INPUT_KEY)       { return 3; }  # id, keysym, mods
+    if (kind == SETU_INPUT_KEY)       { return 3; }  # id, usage, state
     if (kind == SETU_INPUT_PTR_MOVE)  { return 3; }  # id, x, y
     if (kind == SETU_INPUT_PTR_BTN)   { return 3; }  # id, button, state
     if (kind == SETU_INPUT_PTR_SCROLL) { return 2; }  # id, delta
@@ -231,6 +280,9 @@ fn setu_kind_argc(kind): i64 {
     if (kind == SETU_CLIP_ASK)        { return 4; }  # id, serial, offset, bytes
     if (kind == SETU_CLIP_TEXT)       { return 6; }  # id, place, four words of text
     if (kind == SETU_THEME)           { return 5; }  # id, four words of name
+    if (kind == SETU_CAPS)            { return 2; }  # id, can
+    if (kind == SETU_TITLE)           { return 6; }  # id, place, four words of text
+    if (kind == SETU_CURSOR)          { return 2; }  # id, shape
     return 0 - 1;                                     # unknown kind sentinel
 }
 
@@ -371,11 +423,17 @@ fn setu_commit(id): i64 {
     return setu__commit_into(m, id);
 }
 
-fn setu_close(id): i64 {
-    var m = setu_msg_begin(SETU_CLOSE);
-    if (m == 0) { return 0; }
+# setu_close's message, written into caller-owned `m` (SETU_MSG_SIZE bytes). Returns `m`. Internal.
+fn setu__close_into(m, id): i64 {
+    setu__msg_init(m, SETU_CLOSE);
     setu_msg_set_arg(m, 0, id);
     return m;
+}
+
+fn setu_close(id): i64 {
+    var m = setu_msg_new();
+    if (m == 0) { return 0; }
+    return setu__close_into(m, id);
 }
 
 fn setu_input_key(id, keysym, mods): i64 {
@@ -507,6 +565,79 @@ fn setu_theme_name(m, out): i64 {
     return n;
 }
 
+# ---- what a desktop can, and what a window says of itself ----
+#
+# Into a message of the caller's, SETU_MSG_SIZE bytes, like the clipboard's.
+
+# @public — what the desktop can do (SetuCap bits), to a surface with SETU_SURF_CAPS and ahead of its SURFACE_CREATED.
+fn setu_caps_into(m, id, can): i64 {
+    setu__msg_init(m, SETU_CAPS);
+    setu_msg_set_arg(m, 0, id);
+    setu_msg_set_arg(m, 1, can);
+    return m;
+}
+
+# @public — which shape the pointer has over the content of window `id`, a SetuCursor.
+fn setu_cursor_into(m, id, shape): i64 {
+    setu__msg_init(m, SETU_CURSOR);
+    setu_msg_set_arg(m, 0, id);
+    setu_msg_set_arg(m, 1, shape);
+    return m;
+}
+
+# @public — one piece of window `id`'s title. `title` is the START of the title and `bytes` all of it, 0 to
+# SETU_TITLE_MOST; the piece is the SETU_TITLE_PIECE bytes from `at` on, a multiple of SETU_TITLE_PIECE, and what is
+# behind the title's end is 0. A title is sent from `at` 0 on, piece by piece, while `at` < `bytes`. One of 0 bytes is a
+# single piece, and takes the title away.
+# WHY PIECES: a record holds 64 bytes, and beside the id and the place that leaves 32.
+# ⛔ WHY EVERY PIECE HAS A SERIAL AND THE LENGTH: agnos drops the oldest record of a full channel, so any piece can be
+# missing, and the end of a later title must never finish an earlier one. `serial` is 1 to 0x7FFFFFFF, and another one
+# for every title that is sent, also when it is the same text again.
+# The text is UTF-8. ⚠ The receiver looks at what it shows: nothing here says that it is one line, or text at all.
+fn setu_title_into(m, id, serial, bytes, at, title): i64 {
+    setu__msg_init(m, SETU_TITLE);
+    setu_msg_set_arg(m, 0, id);
+    setu_msg_set_arg(m, 1, (serial << 32) | ((bytes & 0xFFFF) << 16) | (at & 0xFFFF));
+    return setu__msg_put32(m, 2, title + at, bytes - at);
+}
+
+# What has come of a title so far: a record of the receiver's, one for each window. All 0 to begin with.
+enum SetuTitleIn {
+    SETU_T_KEY  = 0;           # serial and length of the title that is coming
+    SETU_T_GOT  = 8;           # how much of it is there, which is where the next piece belongs; -1 when none is coming
+    SETU_T_TEXT = 16;          # its bytes, SETU_TITLE_MOST at most
+    SETU_T_SZ   = 144;
+}
+
+# @public — take a SETU_TITLE into the record `t`. Returns the title's length once all of it is there, 0 to
+# SETU_TITLE_MOST, and it is at t + SETU_T_TEXT, WITHOUT a 0 behind it; else -1.
+# A title of which a piece is missing never comes out, and neither does one made of two: a piece is only taken where the
+# one before it ended, under the same serial and length. The next title begins again with its first piece.
+# ⚠ Whose title it is (the first argument) is the caller's to look at, before this.
+# ⛔ UNTRUSTED INPUT. SETU_T_GOT is only ever 0, 32, 64, 96 or -1, `at` has to be equal to it, and
+# `at + 32 < bytes <= 128` is the only way on. So no piece is written behind SETU_T_TEXT + 128, whatever comes.
+fn setu_title_take(t, m): i64 {
+    var place = setu_msg_arg(m, 1);
+    var at = place & 0xFFFF;
+    var key = place >> 16;                         # serial and length together; >> is logical
+    var bytes = key & 0xFFFF;
+    if (at == 0) {
+        store64(t + SETU_T_KEY, key);
+        store64(t + SETU_T_GOT, 0);
+    }
+    if ((key != load64(t + SETU_T_KEY)) || (at != load64(t + SETU_T_GOT)) || (bytes > SETU_TITLE_MOST)) {
+        store64(t + SETU_T_GOT, 0 - 1);
+        return 0 - 1;
+    }
+    setu__msg_get32(m, 2, t + SETU_T_TEXT + at);
+    if (at + SETU_TITLE_PIECE < bytes) {
+        store64(t + SETU_T_GOT, at + SETU_TITLE_PIECE);
+        return 0 - 1;
+    }
+    store64(t + SETU_T_GOT, 0 - 1);
+    return bytes;
+}
+
 # ================================================================
 # Kind name lookup — returns a cstring (never null). Diagnostics only.
 # ================================================================
@@ -528,5 +659,8 @@ fn setu_kind_name(kind): i64 {
     if (kind == SETU_CLIP_ASK)        { return "CLIP_ASK"; }
     if (kind == SETU_CLIP_TEXT)       { return "CLIP_TEXT"; }
     if (kind == SETU_THEME)           { return "THEME"; }
+    if (kind == SETU_CAPS)            { return "CAPS"; }
+    if (kind == SETU_TITLE)           { return "TITLE"; }
+    if (kind == SETU_CURSOR)          { return "CURSOR"; }
     return "UNKNOWN";
 }

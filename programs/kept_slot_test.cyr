@@ -1,0 +1,456 @@
+# programs/kept_slot_test.cyr — agnos's rule for a buffer that a resize replaced: it is kept for a while, never more
+# than two of them, and none when there is no slot left.
+#
+# ⛔ WHY THIS EXISTS. The compositor takes a COMMIT at the start of a frame and copies the pixels near its end. A
+# client that freed the old slot right after its COMMIT took it away in between, on a machine with several CPUs, and
+# the window showed no content for that frame. A kept slot is one of 16 that the whole system has, so what is kept has
+# to go again: by the clock, by number, and at once when somebody needs it.
+#
+# On Linux the suite sets SETU_OLD_BY_TIME, and files stand for the slots, so all of the rule runs there too, only not
+# the kernel's own table. On agnos (both_ends.cyr) it runs against that. Linux's own rule, by what the compositor has
+# taken, is resize_test.cyr's.
+# Time is moved by changing the times in the client's record, and really waited for only once.
+
+include "programs/both_ends.cyr"
+
+var fails = 0;
+
+fn ck(what, got, want) {
+    if (got != want) {
+        fails = fails + 1;
+        if (fails > 40) { return 0; }
+        sys_write(1, "kept_slot_test: FAIL ", 21);
+        sys_write(1, what, strlen(what));
+        sys_write(1, " got=", 5); print_num(got);
+        sys_write(1, " want=", 6); print_num(want);
+        sys_write(1, "\n", 1);
+    }
+    return 0;
+}
+
+# ---- the rule by itself ----
+
+# Every row of up to three ages, the oldest first, and every number that may stay. The answer is worked out in another
+# way than the rule does it: as many as are old enough or as many as are too many, whichever is more.
+fn the_rule() {
+    var ages: i64[8];
+    ages[0] = 100000; ages[1] = 251; ages[2] = 250; ages[3] = 249; ages[4] = 1; ages[5] = 0; ages[6] = 0 - 5;
+    var when: i64[3];
+    var now = 5000000;
+    var n = 0;
+    while (n <= 3) {
+        var a = 0;
+        while (a < 343) {
+            var x = a / 49;
+            var y = (a / 7) % 7;
+            var z = a % 7;
+            if ((x <= y) && (y <= z)) {
+                when[0] = now - ages[x];
+                when[1] = now - ages[y];
+                when[2] = now - ages[z];
+                var old = 0;
+                if ((n > 0) && (ages[x] >= 250)) { old = old + 1; }
+                if ((n > 1) && (ages[y] >= 250)) { old = old + 1; }
+                if ((n > 2) && (ages[z] >= 250)) { old = old + 1; }
+                var most = 0;
+                while (most <= 4) {
+                    var want = old;
+                    if (n - most > want) { want = n - most; }
+                    ck("rule: how many may go", setu__old_may_go(&when, n, now, most), want);
+                    most = most + 1;
+                }
+            }
+            a = a + 1;
+        }
+        n = n + 1;
+    }
+    ck("rule: for how long", SETU_OLD_KEEP_MS, 250);
+    ck("rule: how many", SETU_OLD_SLOTS, 2);
+    ck("rule: and the record has room for them", SETU_C_SZ - SETU_C_OLD_MS >= SETU_OLD_SLOTS * 8, 1);
+    return 0;
+}
+
+# ---- a client that changes its size ----
+
+var pix = 0;
+var msg = 0;
+var desk = 0;
+var ids: i64[64];                  # buffer id by frame number
+
+# Present frame `k`, 8 + k by 4, whose first word is its number. What setu_client_present said.
+fn show(c, k) {
+    memset(pix, k, 4 * 4 * 80);
+    var r = setu_client_present(c, pix, 8 + k, 4);
+    if (r == 0) { ids[k] = load64(c + SETU_C_BUFID); }
+    return r;
+}
+
+# Does the buffer of frame `k` still hold it?
+fn holds(k) {
+    var word[4];
+    store32(&word, 0 - 1);
+    if (setu_buf_read(ids[k], &word, 4) != 0) { return 0; }
+    return load8(&word) == k;
+}
+
+fn waiting(c) { return load64(c + SETU_C_OLDN); }
+
+# As if each that waits had been replaced `ms` milliseconds ago. Below 0 it is still to come, and then nothing goes by
+# its age, however long this process is kept from running between two lines.
+fn aged(c, ms) {
+    var now = setu__now_ms();
+    var i = 0;
+    while (i < waiting(c)) { store64(c + SETU_C_OLD_MS + i * 8, now - ms); i = i + 1; }
+    return 0;
+}
+
+fn taken() {
+    var n = 0;
+    while (next_record(desk, msg) > 0) { n = n + 1; }
+    return n;
+}
+
+# A client with a window that shows frame 0.
+fn begin() {
+    var c = both_ends(&desk);
+    ck("a connection", c != 0, 1);
+    setu_send(desk, setu_surface_created(5));
+    ck("frame 0", show(c, 0), 0);
+    taken();
+    return c;
+}
+
+fn finish(c) {
+    setu_client_close(c);
+    end_close(desk);
+    return 0;
+}
+
+fn one_resize() {
+    var c = begin();
+    ck("one: nothing to wait for", setu_client_due(c), 0 - 1);
+    ck("one: another size", show(c, 1), 0);
+    aged(c, 0);
+    ck("one: the one before is still there", holds(0), 1);
+    ck("one: although the COMMIT was taken", taken(), 2);
+    ck("one: an idle poll", client_idle(c, msg), 0);
+    ck("one: leaves it", holds(0), 1);
+    ck("one: and it is due within the time", setu_client_due(c) <= 250, 1);
+    aged(c, 50);
+    var due = setu_client_due(c);
+    ck("one: 50 ms later in less", (due > 0) & (due <= 200), 1);
+    client_idle(c, msg);
+    show(c, 1);
+    ck("one: and it still stays", holds(0), 1);
+    aged(c, 250);
+    ck("one: 250 ms later it is due", setu_client_due(c), 0);
+    client_idle(c, msg);
+    ck("one: and a poll frees it", holds(0), 0);
+    ck("one: not the one that is shown", holds(1), 1);
+    ck("one: nothing waits", waiting(c), 0);
+    ck("one: nothing to wait for any more", setu_client_due(c), 0 - 1);
+    # A client that draws all the time and never polls.
+    ck("one: a third size", show(c, 2), 0);
+    aged(c, 250);
+    ck("one: the same size again", show(c, 2), 0);
+    ck("one: a present frees it as well", holds(1), 0);
+    ck("one: and shows its own", holds(2), 1);
+    finish(c);
+    ck("one: closed, and it is gone", holds(2), 0);
+    return 0;
+}
+
+# As fast as it can, forty sizes: never refused, and never more than two of the old ones.
+fn a_dragged_edge() {
+    var c = begin();
+    var k = 1;
+    while (k <= 40) {
+        aged(c, 0 - 100000);
+        ck("drag: every size is taken", show(c, k), 0);
+        taken();
+        ck("drag: the one before is there", holds(k - 1), 1);
+        if (k >= 2) { ck("drag: and the one before that", holds(k - 2), 1); }
+        if (k >= 3) { ck("drag: but no older one", holds(k - 3), 0); }
+        ck("drag: two wait at most", waiting(c) <= 2, 1);
+        k = k + 1;
+    }
+    # The older of the two is due first.
+    aged(c, 0 - 100000);
+    store64(c + SETU_C_OLD_MS, setu__now_ms() - 250);
+    client_idle(c, msg);
+    ck("drag: the oldest goes alone", (holds(38) << 1) | holds(39), 1);
+    ck("drag: one waits", waiting(c), 1);
+    ck("drag: and it is another one's time", setu_client_due(c) > 0, 1);
+    show(c, 41);
+    ck("drag: two again", waiting(c), 2);
+    finish(c);
+    k = 38;
+    while (k <= 41) { ck("drag: closed, all gone", holds(k), 0); k = k + 1; }
+    return 0;
+}
+
+# A clock that stands still or goes back frees nothing by its age. The number still holds.
+fn a_clock_that_goes_back() {
+    var c = begin();
+    show(c, 1);
+    aged(c, 0 - 100000);
+    ck("clock: due within the time and not in hours", setu_client_due(c), 250);
+    client_idle(c, msg);
+    ck("clock: it stays", holds(0), 1);
+    taken();
+    var k = 2;
+    while (k <= 10) {
+        show(c, k);
+        aged(c, 0 - 100000);
+        taken();
+        ck("clock: two at most", waiting(c) <= 2, 1);
+        k = k + 1;
+    }
+    ck("clock: the old ones went", holds(7), 0);
+    finish(c);
+    return 0;
+}
+
+# ---- no slot left ----
+
+# Nothing can be had from here on for `times` tries of setu_buf_create, until vacate(). When there is no slot left, the
+# size that is wanted and the smallest there is are both tried: two. One is a size that there is no slot for.
+var full: i64[16];
+var full_n = 0;
+var full_base = 0;
+fn occupy(times) {
+    full_n = 0;
+    #ifdef CYRIUS_TARGET_AGNOS
+    # The table itself, whatever `times` says.
+    while (full_n < 16) {
+        var id = setu_buf_create(4096);
+        if (id <= 0) { break; }
+        full[full_n] = id;
+        full_n = full_n + 1;
+    }
+    return full_n;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    # A directory at each of the names that it tries next.
+    full_base = _setu_buf_counter;
+    var p[48];
+    while (full_n < times * SETU_BUF_CREATE_TRIES) {
+        full_n = full_n + 1;
+        setu_buf_path(sys_getpid() * 100000 + full_base + full_n, &p);
+        if (sys_mkdirat(AT_FDCWD, &p, 448) != 0) { return 0 - 1; }
+    }
+    return full_n;
+    #endif
+}
+
+fn vacate() {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var p[48];
+    #endif
+    while (full_n > 0) {
+        #ifdef CYRIUS_TARGET_AGNOS
+        full_n = full_n - 1;
+        setu_buf_close(full[full_n]);
+        #endif
+        #ifndef CYRIUS_TARGET_AGNOS
+        setu_buf_path(sys_getpid() * 100000 + full_base + full_n, &p);
+        sys_unlinkat(AT_FDCWD, &p, AT_REMOVEDIR);
+        full_n = full_n - 1;
+        #endif
+    }
+    return 0;
+}
+
+fn no_slot_left() {
+    var c = begin();
+    show(c, 1);
+    aged(c, 0 - 100000);
+    show(c, 2);
+    aged(c, 0 - 100000);
+    taken();
+    ck("full: two wait", waiting(c), 2);
+    ck("full: nobody gets a slot", occupy(2) > 0, 1);
+    ck("full: the next size is had all the same", show(c, 3), 0);
+    ck("full: the first that waited gave way", holds(0), 0);
+    ck("full: the second too", holds(1), 0);
+    ck("full: the one that was shown is kept", holds(2), 1);
+    ck("full: the new one is there", holds(3), 1);
+    ck("full: one waits", waiting(c), 1);
+    ck("full: a frame went out", taken(), 2);
+    vacate();
+    # With nothing to give way it is refused, once, and nothing changes.
+    aged(c, 250);
+    client_idle(c, msg);
+    ck("full: none waits", waiting(c), 0);
+    #ifndef CYRIUS_TARGET_AGNOS
+    var before = _setu_buf_counter;
+    #endif
+    occupy(1);
+    ck("full: refused", show(c, 4), 0 - 45);
+    #ifndef CYRIUS_TARGET_AGNOS
+    ck("full: tried once", _setu_buf_counter - before, SETU_BUF_CREATE_TRIES);
+    #endif
+    ck("full: nothing was sent", taken(), 0);
+    ck("full: the held one stands", holds(3), 1);
+    ck("full: and is still shown", show(c, 3), 0);
+    vacate();
+    ck("full: with room again it is had", show(c, 4), 0);
+    aged(c, 0 - 100000);
+    taken();
+    #ifndef CYRIUS_TARGET_AGNOS
+    # Giving way does not help when the reason is another one: refused, and the held one stands.
+    ck("full: one waits again", waiting(c), 1);
+    occupy(3);
+    ck("full: refused after all", show(c, 5), 0 - 45);
+    ck("full: nothing was sent for it", taken(), 0);
+    ck("full: the held one still stands", holds(4), 1);
+    ck("full: what waited is given up", waiting(c), 0);
+    ck("full: and gone", holds(3), 0);
+    vacate();
+    #endif
+    finish(c);
+    return 0;
+}
+
+# A client whose frame 2 is shown, and 0 and 1 wait.
+fn two_wait() {
+    var c = begin();
+    show(c, 1);
+    aged(c, 0 - 100000);
+    show(c, 2);
+    aged(c, 0 - 100000);
+    taken();
+    ck("room: two wait", waiting(c), 2);
+    return c;
+}
+
+# More than any slot of agnos holds, with memory of the graphics card or without.
+const TOO_LARGE = 33554433;
+
+# No slot of that size, and others are there. What waits would not make one, so it stays for the desktop.
+fn no_slot_so_large() {
+    var c = two_wait();
+    #ifndef CYRIUS_TARGET_AGNOS
+    occupy(1);
+    ck("large: the size is refused", show(c, 3), 0 - 45);
+    vacate();
+    ck("large: both are still there", holds(0) & holds(1), 1);
+    ck("large: the small one that told why is not", last_one_stays(), 0);
+    occupy(1);
+    #endif
+    ck("large: and there is no room for it", setu_client_has_room(c, TOO_LARGE), 0);
+    vacate();
+    ck("large: both are there after that too", holds(0) & holds(1), 1);
+    ck("large: and wait", waiting(c), 2);
+    ck("large: nothing was sent", taken(), 0);
+    ck("large: another size is had", show(c, 4), 0);
+    finish(c);
+    return 0;
+}
+
+#ifndef CYRIUS_TARGET_AGNOS
+# Does the buffer that was made last still exist?
+fn last_one_stays() {
+    return setu_buf_read(sys_getpid() * 100000 + _setu_buf_counter, pix, 1) == 0;
+}
+#endif
+
+# The question whether there is room has the answer that the present would have, and keeps nothing for itself.
+fn is_there_room() {
+    var c = two_wait();
+    var free = occupy(1);
+    vacate();
+    ck("room: there is", setu_client_has_room(c, 4096), 1);
+    ck("room: and nothing had to go", holds(0) & holds(1), 1);
+    ck("room: as many are free as before", occupy(1), free);
+    vacate();
+    # Of what waits, what has had its time goes first.
+    store64(c + SETU_C_OLD_MS, setu__now_ms() - 250);
+    ck("room: there is again", setu_client_has_room(c, 4096), 1);
+    ck("room: the one whose time was up went", holds(0), 0);
+    ck("room: the other did not", holds(1), 1);
+    occupy(2);
+    ck("room: no slot left, and there is all the same", setu_client_has_room(c, 4096), 1);
+    ck("room: the other one went for it", holds(1), 0);
+    ck("room: none waits", waiting(c), 0);
+    ck("room: the one that is shown is there", holds(2), 1);
+    ck("room: nothing was sent", taken(), 0);
+    vacate();
+    #ifndef CYRIUS_TARGET_AGNOS
+    ck("room: the one it tried with is gone", last_one_stays(), 0);
+    var before = _setu_buf_counter;
+    #endif
+    occupy(1);
+    ck("room: none left and none to give: there is not", setu_client_has_room(c, 4096), 0);
+    #ifndef CYRIUS_TARGET_AGNOS
+    ck("room: tried once", _setu_buf_counter - before, SETU_BUF_CREATE_TRIES);
+    #endif
+    vacate();
+    finish(c);
+    return 0;
+}
+
+# The clock itself: what setu_client_due says is when a poll frees it.
+fn a_real_quarter_of_a_second() {
+    var c = begin();
+    var t0 = setu__now_ms();
+    show(c, 1);
+    taken();
+    var polls = 0;
+    while (waiting(c) > 0 && polls < 100) {
+        var due = setu_client_due(c);
+        if (due > 0) { sleep_ms(due); }
+        client_idle(c, msg);
+        polls = polls + 1;
+    }
+    var took = setu__now_ms() - t0;
+    ck("time: it went", holds(0), 0);
+    ck("time: not before its time", took >= 250, 1);
+    ck("time: and not long after it", took < 2000, 1);
+    ck("time: without asking all the time", polls <= 60, 1);
+    finish(c);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    pix = alloc(4 * 4 * 80);
+    msg = setu_msg_new();
+    #ifdef CYRIUS_TARGET_AGNOS
+    ck("agnos goes by the clock", SETU_OLD_BY_TIME, 1);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    ck("Linux does not", SETU_OLD_BY_TIME, 0);
+    var c = begin();
+    show(c, 1);
+    ck("Linux: a buffer waits", waiting(c), 1);
+    ck("Linux: and not for the clock", setu_client_due(c), 0 - 1);
+    # Its COMMIT has not been read, and a desktop that finds no buffer there ends the client. So it makes no room.
+    occupy(3);
+    ck("Linux: no room", setu_client_has_room(c, 4096), 0);
+    vacate();
+    ck("Linux: and it waits as before", holds(0) & (waiting(c) == 1), 1);
+    taken();
+    ck("Linux: room, when there is some", setu_client_has_room(c, 4096), 1);
+    ck("Linux: and it goes once everything was read", holds(0) | waiting(c), 0);
+    finish(c);
+    SETU_OLD_BY_TIME = 1;
+    #endif
+    the_rule();
+    one_resize();
+    a_dragged_edge();
+    a_clock_that_goes_back();
+    no_slot_left();
+    no_slot_so_large();
+    is_there_room();
+    a_real_quarter_of_a_second();
+    if (fails != 0) { sys_write(1, "kept_slot_test: FAILED\n", 23); if (fails > 255) { return 255; } return fails; }
+    var ok = "kept_slot_test: PASS (a replaced slot stays 250 ms, two at most, and gives way when none is left;\n";
+    sys_write(1, ok, strlen(ok));
+    var ok2 = "  a poll, a present or the close frees it, and setu_client_due says when)\n";
+    sys_write(1, ok2, strlen(ok2));
+    return 0;
+}
+
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

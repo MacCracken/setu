@@ -129,6 +129,11 @@ jobs:
         # A claim in a changelog is not a property of the code; this makes it one.
         run: sh scripts/check-no-tcp-on-agnos.sh
 
+      - name: Replaced slots are kept on the agnos target
+        # One line of the agnos arm switches that on, and no test here notices when it is missing: kept_slot_test runs
+        # on Linux, where it sets the variable itself.
+        run: sh scripts/check-slots-kept-on-agnos.sh
+
       - name: Build (link-check, DCE on)
         run: |
           mkdir -p build

@@ -52,6 +52,14 @@ fn roundtrip(msg, buf, cap): i64 {
     return 0;
 }
 
+# A title of 128 bytes, for a piece of it.
+fn all_letters(): i64 {
+    var t = alloc(128);
+    var i = 0;
+    while (i < 128) { store8(t + i, 'a' + i % 26); i = i + 1; }
+    return t;
+}
+
 fn main(): i64 {
     alloc_init();
 
@@ -196,8 +204,47 @@ fn main(): i64 {
     check(streq(&name, "a-name-of-exactly-32-bytes-long!"), 1);
     setu_theme_into(&clip, 1, "");
     check(setu_theme_name(&clip, &name), 0);
-    check(SETU_KIND_MAX, SETU_THEME);
     check(streq(setu_kind_name(SETU_THEME), "THEME"), 1);
+
+    # ---- (I) what a desktop can, a title and a cursor ----
+    # Their bytes on the wire and all that can happen to a title: title_test.cyr.
+    roundtrip(setu_caps_into(&clip, 42, 7), buf, cap);
+    roundtrip(setu_caps_into(&clip, 42, 0 - 1), buf, cap);
+    check(setu_encoded_len(&clip), 32);
+    roundtrip(setu_cursor_into(&clip, 42, SETU_CURSOR_HAND), buf, cap);
+    check(setu_encoded_len(&clip), 32);
+    roundtrip(setu_title_into(&clip, 42, 0x7FFFFFFF, 128, 96, all_letters()), buf, cap);
+    check(setu_encoded_len(&clip), 64);
+    check(streq(setu_kind_name(SETU_CAPS), "CAPS"), 1);
+    check(streq(setu_kind_name(SETU_TITLE), "TITLE"), 1);
+    check(streq(setu_kind_name(SETU_CURSOR), "CURSOR"), 1);
+    # Every kind there is has a number of arguments and a name, and the first one behind them is refused.
+    check(SETU_KIND_MAX, SETU_CURSOR);
+    var k = SETU_KIND_MIN;
+    while (k <= SETU_KIND_MAX) {
+        check(setu_kind_argc(k) >= 1, 1);
+        check(setu_kind_argc(k) <= 6, 1);                # a record is 64 bytes on both targets
+        check(streq(setu_kind_name(k), "UNKNOWN"), 0);
+        k = k + 1;
+    }
+    check(setu_kind_argc(k), 0 - 1);
+    setu_put_i64(unk, 0, k);
+    setu_put_i64(unk, 8, 2);
+    check(setu_decode(unk, 32, uout), 0 - SETU_ERR_BADMSG);
+    # A kind that is known, with an argument too few or too many, or cut short.
+    k = SETU_CAPS;
+    while (k <= SETU_CURSOR) {
+        var n = setu_kind_argc(k);
+        setu_put_i64(unk, 0, k);
+        setu_put_i64(unk, 8, n + 1);
+        check(setu_decode(unk, cap, uout), 0 - SETU_ERR_BADMSG);
+        setu_put_i64(unk, 8, n - 1);
+        check(setu_decode(unk, cap, uout), 0 - SETU_ERR_BADMSG);
+        setu_put_i64(unk, 8, n);
+        check(setu_decode(unk, (2 + n) * 8 - 1, uout), 0 - SETU_ERR_SHORT);
+        check(setu_decode(unk, (2 + n) * 8, uout), (2 + n) * 8);
+        k = k + 1;
+    }
 
     # ---- report ----
     if (g_fails == 0) {

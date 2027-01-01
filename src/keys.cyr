@@ -1,4 +1,4 @@
-# keys.cyr — what the key numbers on the wire stand for (0.12.0).
+# keys.cyr — what the key numbers on the wire stand for (0.12.0), and which modifiers a key event says are held.
 #
 # `SETU_INPUT_KEY` carries a USB HID usage of the Keyboard page (HID Usage Tables 1.4, page 0x07): the number of
 # a key and not of a character. 0x04 is the key with an A on it. This is the table from one to the other, so
@@ -34,4 +34,16 @@ fn setu_key_char(usage, shift, caps): i64 {
     if (usage == 0x67) { c = 61; }                       # the keypad's =
     if (c == 1) { return 0; }
     return c;
+}
+
+# @public — what a key event says is held (SetuKeyState bits), from the eight modifier keys as one bit each: that of
+# usage 0xE0 + i at bit i, which is LCtrl, LShift, LAlt, LSuper and then the same four on the right. For a compositor,
+# which keeps them so. SETU_KEY_DOWN is never in it: that is the key's own.
+fn setu_key_held(bits): i64 {
+    var held = 0;
+    if ((bits & 0x11) != 0) { held = held | SETU_KEY_CTRL; }
+    if ((bits & 0x22) != 0) { held = held | SETU_KEY_SHIFT; }
+    if ((bits & 0x44) != 0) { held = held | SETU_KEY_ALT; }
+    if ((bits & 0x88) != 0) { held = held | SETU_KEY_SUPER; }
+    return held;
 }

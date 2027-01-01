@@ -232,6 +232,33 @@ fn t_client(sfd, path, rbuf) {
     ck("present: its kind", setu_msg_kind(m), SETU_COMMIT);
     ck("present: its surface", setu_msg_arg(m, 0), 77);
 
+    # A title and a cursor that are others each time, and a focus that has both said once more. The desktop said that it
+    # can do it: this client's record is told so by hand, because its handshake is over.
+    store64(c + SETU_C_CAN, SETU_CAP_TITLE | SETU_CAP_CURSOR);
+    var title = alloc(128);
+    j = 0;
+    while (j < 128) { store8(title + j, 'a' + j % 26); j = j + 1; }
+    var focus = alloc(64);
+    var flen = setu_encode(setu_input_focus(77, 1), focus, 64);
+    ok = 0;
+    u0 = alloc_used();
+    i = 0;
+    while (i < N) {
+        store64(title, i);
+        setu_client_set_title(c, title, 128);
+        setu_client_set_cursor(c, 1 + i % 3);
+        var recs = drain(pfd, rbuf, 9);
+        sys_write(pfd, focus, flen);
+        setu_client_poll_input(c, m);
+        setu_client_poll_input(c, m);
+        if ((recs == 5) && (drain(pfd, rbuf, 9) == 5)) { ok = ok + 1; }
+        i = i + 1;
+    }
+    used = alloc_used() - u0;
+    ck("title, cursor and focus: five records, and five more", ok, N);
+    ck("title, cursor and focus: bytes allocated", used, 0);
+    said("setu_client_set_title + setu_client_set_cursor + a focus", N, used);
+
     # The shared buffer itself, as a compositor reads it every frame.
     var bid = load64(c + SETU_C_BUFID);
     var dst = alloc(w * h * 4);
@@ -290,9 +317,9 @@ fn main(): i64 {
     if (fails != 0) { sys_write(1, "zero_alloc_test: FAILED\n", 24); return 1; }
     var ok = "zero_alloc_test: PASS (10,000 calls each of setu_send, setu_recv, setu_read_msg_ms,\n";
     sys_write(1, ok, strlen(ok));
-    var ok2 = "  setu_read_msg, setu_poll_input, setu_client_poll_input, setu_client_present and the\n";
+    var ok2 = "  setu_read_msg, setu_poll_input, setu_client_poll_input, setu_client_present, the title, the\n";
     sys_write(1, ok2, strlen(ok2));
-    var ok3 = "  buffer write/read allocate 0 B)\n";
+    var ok3 = "  cursor and the buffer write/read allocate 0 B)\n";
     sys_write(1, ok3, strlen(ok3));
     return 0;
     #endif

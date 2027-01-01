@@ -44,7 +44,8 @@ include "lib/assert.cyr"
 # setu domain modules — flat, dependency order.
 # error.cyr is dep-free (the shared error vocabulary). proto.cyr (the
 # SetuMsg record + message kinds + per-kind argc table + constructors)
-# builds on it. keys.cyr (what a key's number types) needs nothing.
+# builds on it. keys.cyr (what a key's number types, and the word of what
+# is held) needs proto's enum alone.
 # codec.cyr (pure encode/decode of the LE i64 wire frame)
 # builds on both — it validates via proto's table and reports via error's
 # codes. buf.cyr (the shared-buffer present path) needs only the stdlib.

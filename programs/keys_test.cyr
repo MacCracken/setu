@@ -1,5 +1,5 @@
 # programs/keys_test.cyr — RUN test for setu_key_char: every usage there can be, plain, with Shift, with Caps
-# Lock and with both.
+# Lock and with both. And for setu_key_held: every way to hold the eight modifier keys.
 #
 # What each key types is written out here by its name in the HID Usage Tables, and not as the table in
 # src/keys.cyr is laid out. Exit code = number of failed checks (0 = PASS).
@@ -70,8 +70,22 @@ fn main(): i64 {
         check(on, 1, "a character that no key types");
         c = c + 1;
     }
+    # What a key event says is held, for all 256 ways to hold them: each by its name, on either side.
+    var bits = 0;
+    while (bits < 256) {
+        var held = 0;
+        if (((bits & 1) != 0) || ((bits & 16) != 0)) { held = held + SETU_KEY_CTRL; }
+        if (((bits & 2) != 0) || ((bits & 32) != 0)) { held = held + SETU_KEY_SHIFT; }
+        if (((bits & 4) != 0) || ((bits & 64) != 0)) { held = held + SETU_KEY_ALT; }
+        if (((bits & 8) != 0) || ((bits & 128) != 0)) { held = held + SETU_KEY_SUPER; }
+        check(setu_key_held(bits), held, "held, with the modifier keys above");
+        bits = bits + 1;
+    }
+    check(setu_key_held(0xFF) & SETU_KEY_DOWN, 0, "that a key is down is never in it");
+    check(setu_key_held(0xFF), 30, "and all of them are 2, 4, 8 and 16");
     var h0 = alloc_used();
     setu_key_char(0x04, 0, 0);
+    setu_key_held(0x02);
     check(alloc_used() - h0, 0, "it allocates nothing");
     if (g_fails == 0) { println("keys_test: PASS"); }
     if (g_fails > 255) { g_fails = 255; }

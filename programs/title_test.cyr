@@ -1,0 +1,349 @@
+# programs/title_test.cyr — a title in pieces: whole or not at all, whatever is lost on the way, and whatever is sent.
+#
+# ⛔ WHY THIS EXISTS. agnos drops the oldest record of a full channel and tells nobody, so any piece of a title can be
+# missing, and the pieces of the next one follow. A caption made of two titles would be a lie about what the window
+# shows, and nobody would see it happen. This tries every loss there is, of one, two and three titles in a row.
+#
+# ⭐ THE BYTES ARE WRITTEN OUT HERE. Once these three messages are published their layouts are for good, and a round
+# trip through setu's own two ends would not notice a layout that both of them changed. So the frames of SETU_CAPS,
+# SETU_TITLE and SETU_CURSOR are compared with bytes that are spelled out, as are the numbers of the flags, of the
+# capabilities, of the held keys and of the cursors.
+#
+# The receiving record stands between two guards, and every message that is not one of a client's own is tried against
+# them: a piece can only ever be written where its record has room.
+# Pure, so it means the same on both targets. Exit code = number of failed checks, 255 at most (0 = PASS).
+
+include "src/lib.cyr"
+
+var fails = 0;
+
+fn ck(what, got, want) {
+    if (got != want) {
+        fails = fails + 1;
+        if (fails > 40) { return 0; }
+        sys_write(1, "title_test: FAIL ", 17);
+        sys_write(1, what, strlen(what));
+        sys_write(1, " got=", 5); print_num(got);
+        sys_write(1, " want=", 6); print_num(want);
+        sys_write(1, "\n", 1);
+    }
+    return 0;
+}
+
+var GUARD = 4096;
+var room = 0;                      # the guards and the record between them
+var t = 0;                         # the record itself
+var texts = 0;                     # three titles of SETU_TITLE_MOST bytes each, all of them different everywhere
+
+fn text(i) { return texts + i * 256; }
+
+fn fresh() {
+    memset(room, 0xA5, 2 * GUARD + SETU_T_SZ);
+    memset(t, 0, SETU_T_SZ);
+    return 0;
+}
+
+# How many bytes of the two guards are not what they were.
+fn touched() {
+    var n = 0;
+    var i = 0;
+    while (i < GUARD) {
+        if (load8(room + i) != 0xA5) { n = n + 1; }
+        if (load8(t + SETU_T_SZ + i) != 0xA5) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn pieces(bytes) {
+    if (bytes == 0) { return 1; }
+    return (bytes + 31) / 32;
+}
+
+# One piece, through a frame as it is on the wire, into the record. Returns what the receiver said.
+fn piece(serial, bytes, at, title) {
+    var m[80];
+    var got[80];
+    var frame[64];
+    setu_title_into(&m, 7, serial, bytes, at, title);
+    ck("a piece fills one record", setu_encode(&m, &frame, 64), 64);
+    ck("and comes back out of it", setu_decode(&frame, 64, &got), 64);
+    ck("for the window it names", setu_msg_arg(&got, 0), 7);
+    return setu_title_take(t, &got);
+}
+
+# ---- the bytes on the wire ----
+
+# The value of a hexadecimal digit, small letters.
+fn digit(c) {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+
+# The frame of `m` has to be the bytes that `hex` spells, two digits each, with blanks between the words.
+fn frame_is(what, m, hex) {
+    var frame[128];
+    var n = setu_encode(m, &frame, 128);
+    var i = 0;
+    var h = 0;
+    while (load8(hex + h) != 0) {
+        if (load8(hex + h) == 32) { h = h + 1; continue; }
+        ck(what, load8(&frame + i), digit(load8(hex + h)) * 16 + digit(load8(hex + h + 1)));
+        h = h + 2;
+        i = i + 1;
+    }
+    ck(what, n, i);
+    return 0;
+}
+
+fn layouts() {
+    var m[80];
+    # Kind 17, two arguments: the window, and what the desktop can.
+    setu_caps_into(&m, 258, 7);
+    frame_is("SETU_CAPS on the wire", &m, "1100000000000000 0200000000000000 0201000000000000 0700000000000000");
+    # Kind 19, two arguments: the window, and the shape.
+    setu_cursor_into(&m, 258, 2);
+    frame_is("SETU_CURSOR on the wire", &m, "1300000000000000 0200000000000000 0201000000000000 0200000000000000");
+    # Kind 18, six arguments: the window; from the low end 16 bits of where, 16 of how long and 32 of serial; the text.
+    setu_title_into(&m, 258, 0x01020304, 40, 32, "................................12345678 and what is behind it");
+    frame_is("SETU_TITLE on the wire", &m, "1200000000000000 0600000000000000 0201000000000000 2000280004030201 "
+      + "3132333435363738 0000000000000000 0000000000000000 0000000000000000");
+    ck("the kinds", (SETU_CAPS << 16) | (SETU_TITLE << 8) | SETU_CURSOR, 0x111213);
+    ck("the flags", (SETU_SURF_CHORDS << 8) | SETU_SURF_CAPS, 0x1020);
+    ck("what a desktop can", (SETU_CAP_CHORDS << 8) | (SETU_CAP_TITLE << 4) | SETU_CAP_CURSOR, 0x124);
+    ck("a key that is down", SETU_KEY_DOWN, 1);
+    ck("what is held with it", (SETU_KEY_CTRL << 12) | (SETU_KEY_SHIFT << 8) | SETU_KEY_ALT, 0x2408);
+    ck("and Super", SETU_KEY_SUPER, 16);
+    ck("the arrow and the text", (SETU_CURSOR_ARROW << 4) | SETU_CURSOR_TEXT, 1);
+    ck("the hand and none", (SETU_CURSOR_HAND << 4) | SETU_CURSOR_NONE, 0x23);
+    ck("the longest title", SETU_TITLE_MOST, 128);
+    ck("one piece of it", SETU_TITLE_PIECE, 32);
+    ck("the receiver's record", SETU_T_SZ, SETU_T_TEXT + SETU_TITLE_MOST);
+    return 0;
+}
+
+# ---- every length ----
+
+fn every_length() {
+    fresh();
+    var n = 0;
+    while (n <= SETU_TITLE_MOST) {
+        var at = 0;
+        var k = 1;
+        while (k <= pieces(n)) {
+            var r = piece(n + 1, n, at, text(n % 3));
+            if (k < pieces(n)) { ck("nothing before the last piece", r, 0 - 1); }
+            else { ck("the whole of it with the last", r, n); }
+            at = at + 32;
+            k = k + 1;
+        }
+        ck("byte for byte", memeq(t + SETU_T_TEXT, text(n % 3), n), 1);
+        n = n + 1;
+    }
+    ck("every length stays in its record", touched(), 0);
+    return 0;
+}
+
+# ---- every loss ----
+
+# `count` titles in a row, of lengths `n0`, `n1` and `n2`, and of all their pieces those are lost whose bit is set in
+# `lost`. Exactly the titles that came whole must come out, each at its own last piece and with its own bytes.
+fn row(count, n0, n1, n2, lost) {
+    fresh();
+    var bit = 0;
+    var i = 0;
+    while (i < count) {
+        var n = n0;
+        if (i == 1) { n = n1; }
+        if (i == 2) { n = n2; }
+        var whole = 1;
+        var out = 0;
+        var k = 0;
+        while (k < pieces(n)) {
+            if (((lost >> bit) & 1) == 1) { whole = 0; }
+            else {
+                var r = piece(100 + i, n, k * 32, text(i));
+                if (r >= 0) {
+                    out = out + 1;
+                    ck("its length", r, n);
+                    ck("its own bytes", memeq(t + SETU_T_TEXT, text(i), n), 1);
+                    ck("at its last piece", k, pieces(n) - 1);
+                }
+            }
+            bit = bit + 1;
+            k = k + 1;
+        }
+        ck("a title comes out when all of it came", out, whole);
+        i = i + 1;
+    }
+    return bit;
+}
+
+fn every_loss() {
+    var lens: i64[8];
+    lens[0] = 0; lens[1] = 1; lens[2] = 32; lens[3] = 33; lens[4] = 64; lens[5] = 90; lens[6] = 97; lens[7] = 128;
+    # Two in a row, every pair of lengths, every subset of the pieces.
+    var a = 0;
+    while (a < 8) {
+        var b = 0;
+        while (b < 8) {
+            var all = 1 << (pieces(lens[a]) + pieces(lens[b]));
+            var some = 0;
+            while (some < all) { row(2, lens[a], lens[b], 0, some); some = some + 1; }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    # Three of four pieces each: 4,096 ways to lose some of twelve. The same length, so that only the serial tells.
+    var lost = 0;
+    while (lost < 4096) { ck("twelve pieces", row(3, 128, 128, 128, lost), 12); lost = lost + 1; }
+    ck("and nothing outside of the record", touched(), 0);
+    return 0;
+}
+
+# ---- what is not lost but wrong ----
+
+fn out_of_order() {
+    fresh();
+    # The second before the first, one twice, and a last one without the others.
+    ck("the second first", piece(1, 90, 32, text(0)), 0 - 1);
+    ck("then the first", piece(1, 90, 0, text(0)), 0 - 1);
+    ck("then the last", piece(1, 90, 64, text(0)), 0 - 1);
+    ck("which ended it", piece(1, 90, 32, text(0)), 0 - 1);
+    ck("the first again", piece(2, 90, 0, text(0)), 0 - 1);
+    ck("and once more", piece(2, 90, 0, text(0)), 0 - 1);
+    ck("the second", piece(2, 90, 32, text(0)), 0 - 1);
+    ck("the second twice", piece(2, 90, 32, text(0)), 0 - 1);
+    ck("ends it too", piece(2, 90, 64, text(0)), 0 - 1);
+    # The same serial with another length is another title.
+    ck("ninety bytes", piece(3, 90, 0, text(0)), 0 - 1);
+    ck("that turn into sixty", piece(3, 60, 32, text(0)), 0 - 1);
+    ck("are none", piece(3, 90, 64, text(0)), 0 - 1);
+    # The last piece a second time, after the title came out.
+    ck("three pieces", piece(8, 90, 0, text(0)) + piece(8, 90, 32, text(0)) + piece(8, 90, 64, text(0)), 88);
+    ck("the last once more", piece(8, 90, 64, text(0)), 0 - 1);
+    ck("one piece is a whole title", piece(4, 20, 0, text(0)), 20);
+    ck("nothing goes on behind it", piece(4, 20, 32, text(0)), 0 - 1);
+    # The serials' two ends, one behind the other as a client counts them.
+    ck("the last serial, first piece", piece(0x7FFFFFFF, 40, 0, text(1)), 0 - 1);
+    ck("the first serial does not go on with it", piece(1, 40, 32, text(1)), 0 - 1);
+    ck("the last serial whole", piece(0x7FFFFFFF, 40, 0, text(1)) + piece(0x7FFFFFFF, 40, 32, text(1)), 39);
+    ck("a title of nothing", piece(5, 0, 0, text(0)), 0);
+    ck("still nothing outside", touched(), 0);
+    return 0;
+}
+
+# A record that has nothing yet takes nothing but a first piece.
+fn from_nothing() {
+    var at = 32;
+    while (at < 128) {
+        fresh();
+        ck("a later piece on an empty record", piece(0, 128, at, text(0)), 0 - 1);
+        at = at + 32;
+    }
+    return 0;
+}
+
+# ---- what no client of setu's sends ----
+
+# The word `place` as it stands, whatever the record has been through.
+fn hostile(place) {
+    var m[80];
+    setu__msg_init(&m, SETU_TITLE);
+    setu_msg_set_arg(&m, 1, place);
+    setu_msg_set_arg(&m, 2, 0 - 1);
+    setu_msg_set_arg(&m, 3, 0 - 1);
+    setu_msg_set_arg(&m, 4, 0 - 1);
+    setu_msg_set_arg(&m, 5, 0 - 1);
+    return setu_title_take(t, &m);
+}
+
+fn hostile_places() {
+    fresh();
+    ck("60,000 bytes", hostile((9 << 32) | (60000 << 16)), 0 - 1);
+    ck("and what comes behind them", hostile((9 << 32) | (60000 << 16) | 32), 0 - 1);
+    ck("129 bytes", hostile((9 << 32) | (129 << 16)), 0 - 1);
+    ck("a place between two pieces", hostile((9 << 32) | (128 << 16) | 7), 0 - 1);
+    ck("all bits set", hostile(0 - 1), 0 - 1);
+    ck("the top bit alone", hostile(1 << 63), 0);                    # a title of no bytes, with a strange serial
+    # A title that is too long, every piece in its place and one behind the other, as far as the place can count. This
+    # is the one that would write behind the record.
+    var at = 0;
+    var long = 129;
+    while (long <= 65535) {
+        at = 0;
+        while (at < long) {
+            ck("too long, and never a title", hostile((9 << 32) | (long << 16) | at), 0 - 1);
+            at = at + 32;
+        }
+        ck("too long, and nothing outside", touched(), 0);
+        long = long * 2 - 1;
+    }
+    # Every place there can be, behind a first piece that was good.
+    at = 0;
+    while (at < 65536) {
+        hostile((9 << 32) | (128 << 16));
+        if (hostile((9 << 32) | (128 << 16) | at) >= 0) { ck("no place ends 128 bytes after one piece", at, 0 - 1); }
+        at = at + 1;
+    }
+    ck("every place stays inside", touched(), 0);
+    # Every length, first piece alone.
+    var bytes = 0;
+    while (bytes < 65536) {
+        var want = 0 - 1;
+        if (bytes <= 32) { want = bytes; }
+        ck("every length, one piece", hostile((9 << 32) | (bytes << 16)), want);
+        bytes = bytes + 1;
+    }
+    ck("every length stays inside", touched(), 0);
+    # Places near good ones, in any order: two million of them, from a generator that always gives the same.
+    var x = 88172645463325252;
+    var i = 0;
+    var out = 0;
+    var r = 0;
+    while (i < 2000000) {
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        var place = (((x >> 40) & 1) << 32) | (((x >> 8) & 0xFF) << 16) | (((x >> 20) & 7) * 32);
+        if (((x >> 30) & 15) == 0) { place = x; }
+        r = hostile(place);
+        if (r >= 0) { out = out + 1; }
+        if (r > SETU_TITLE_MOST) { ck("never longer than there is room for", r, 0); }
+        var got = load64(t + SETU_T_GOT);
+        if ((got < 0 - 1) || (got > 96) || ((got > 0) && (got % 32 != 0))) { ck("where the next belongs", got, 0); }
+        i = i + 1;
+    }
+    ck("some of them were titles", out > 1000, 1);
+    ck("nothing outside, after two million", touched(), 0);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    room = alloc(2 * GUARD + SETU_T_SZ);
+    t = room + GUARD;
+    texts = alloc(768);
+    var i = 0;
+    while (i < 256) {
+        store8(text(0) + i, i);                    # any byte, 0 too
+        store8(text(1) + i, 255 - i);
+        store8(text(2) + i, (i * 7 + 128) & 255);
+        i = i + 1;
+    }
+    layouts();
+    every_length();
+    every_loss();
+    out_of_order();
+    from_nothing();
+    hostile_places();
+    if (fails != 0) { sys_write(1, "title_test: FAILED\n", 19); if (fails > 255) { return 255; } return fails; }
+    var ok = "title_test: PASS (the frames byte for byte; every length; every loss of one to three titles in a row;\n";
+    sys_write(1, ok, strlen(ok));
+    var ok2 = "  pieces out of order; every place and every length a stranger can send, inside the record)\n";
+    sys_write(1, ok2, strlen(ok2));
+    return 0;
+}
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

@@ -1,0 +1,840 @@
+# programs/tell_test.cyr — what a desktop says it can do, and what a client says of its window: the title, the cursor
+# and that it closes. Over a real connection, with both ends in this process.
+#
+# ⛔ WHY THIS EXISTS. A desktop and its programs are released apart, so every pair of old and new has to work, and
+# neither side can ask the other afterwards. An older desktop passes over a record that it does not know, but stops
+# reading that client for the frame, so a title that is sent to one costs a frame each time and nobody would ever see
+# why. So an older desktop has to be sent NOTHING of this, and a new one all of it, in every order.
+# Both ends here are built from one setu. What an older one does with the new messages is compared by its largest kind,
+# 16 up to setu 0.12.0: `OLD_KIND_MAX` below.
+#
+# Title pieces by themselves, every loss of them and every hostile one: title_test.cyr.
+# Runs on both targets (both_ends.cyr). What only a socket has, no room for a record, is for Linux alone, and what
+# only a channel has, a record that is dropped, for agnos alone.
+
+include "programs/both_ends.cyr"
+
+var OLD_KIND_MAX = 16;
+var FILLED = 64;                   # every record of one size, so that one that is taken makes room for one
+
+var fails = 0;
+
+fn ck(what, got, want) {
+    if (got != want) {
+        fails = fails + 1;
+        sys_write(1, "tell_test: FAIL ", 16);
+        sys_write(1, what, strlen(what));
+        sys_write(1, " got=", 5); print_num(got);
+        sys_write(1, " want=", 6); print_num(want);
+        sys_write(1, "\n", 1);
+    }
+    return 0;
+}
+
+# ---- the desktop's side ----
+
+var d_fd = 0;                      # its end of the connection
+var d_in: i64[18];                 # what has come of a title (SETU_T_SZ bytes)
+var d_title: i64[17];              # the title that is shown, with a 0 behind it
+var d_title_n = 0;
+var d_titles = 0;                  # how many came whole
+var d_pieces = 0;
+var d_serial = 0;                  # the last piece's
+var d_cursor = 0;
+var d_cursors = 0;                 # how many times a shape was said
+var d_attaches = 0;
+var d_commits = 0;
+var d_closed = 0;                  # the id that a SETU_CLOSE named
+var d_unknown = 0;                 # records of a kind that a setu 0.12.0 does not know
+var d_first = 0;                   # what came ahead of the first ATTACH: a title (1), a cursor (2)
+var d_create_flags = 0;
+
+fn desk_new() {
+    memset(&d_in, 0, SETU_T_SZ);
+    memset(&d_title, 0, 136);
+    d_title_n = 0; d_titles = 0; d_pieces = 0; d_serial = 0; d_cursor = 0; d_cursors = 0;
+    d_attaches = 0; d_commits = 0; d_closed = 0; d_unknown = 0; d_first = 0; d_create_flags = 0;
+    return 0;
+}
+
+# Take one record and do what a desktop does with it. Its kind, 0 or -1 as next_record.
+fn desk_take(m) {
+    var kind = next_record(d_fd, m);
+    if (kind > OLD_KIND_MAX) { d_unknown = d_unknown + 1; }
+    if (kind == SETU_CREATE_SURFACE) { d_create_flags = setu_msg_arg(m, 2); }
+    if (kind == SETU_ATTACH) { d_attaches = d_attaches + 1; }
+    if (kind == SETU_COMMIT) { d_commits = d_commits + 1; }
+    if (kind == SETU_CLOSE) { d_closed = setu_msg_arg(m, 0); }
+    if (kind == SETU_CURSOR) {
+        ck("a cursor names its window", setu_msg_arg(m, 0), 5);
+        d_cursor = setu_msg_arg(m, 1);
+        d_cursors = d_cursors + 1;
+        if (d_attaches == 0) { d_first = d_first | 2; }
+    }
+    if (kind == SETU_TITLE) {
+        ck("a title names its window", setu_msg_arg(m, 0), 5);
+        d_pieces = d_pieces + 1;
+        d_serial = setu_msg_arg(m, 1) >> 32;
+        var n = setu_title_take(&d_in, m);
+        if (n >= 0) {
+            d_titles = d_titles + 1;
+            d_title_n = n;
+            memcpy(&d_title, &d_in + SETU_T_TEXT, n);
+            store8(&d_title + n, 0);
+            if (d_attaches == 0) { d_first = d_first | 1; }
+        }
+    }
+    return kind;
+}
+
+# Take all that waits. The number of records.
+fn desk_serve(m) {
+    var n = 0;
+    while (desk_take(m) > 0) { n = n + 1; }
+    return n;
+}
+
+fn desk_says(m) { return setu_send(d_fd, m) > 0; }
+fn desk_focus(on) {
+    var f[80];
+    setu__msg_init(&f, SETU_INPUT_FOCUS);
+    setu_msg_set_arg(&f, 0, 5);
+    setu_msg_set_arg(&f, 1, on);
+    return desk_says(&f);
+}
+
+var pix = 0;                       # a frame of 8 by 8
+var msg = 0;
+
+# A client on a new connection, with a desktop that has not said anything.
+fn begin() {
+    desk_new();
+    var fd = 0;
+    var c = both_ends(&fd);
+    d_fd = fd;
+    ck("a connection", c != 0, 1);
+    return c;
+}
+
+# The same with a window: the desktop was asked what it can do, and said `can`. All that this sent has been taken.
+fn window(can) {
+    var c = begin();
+    var m[80];
+    setu_client_request_caps(c);
+    desk_says(setu_caps_into(&m, 5, can));
+    desk_says(setu_surface_created(5));
+    ck("the window opens", setu_client_open(c, 8, 8), 5);
+    desk_serve(msg);
+    return c;
+}
+
+fn finish(c) {
+    setu_client_close(c);
+    end_close(d_fd);
+    return 0;
+}
+
+fn say(c, title) { return setu_client_set_title(c, title, strlen(title)); }
+
+fn shows(what, title) {
+    ck(what, streq(&d_title, title), 1);
+    ck(what, d_title_n, strlen(title));
+    return 0;
+}
+
+var LONG = "The Cyrius Programming Language: a guide, chapter nineteen, and what is left to say of it";
+
+# ---- an older desktop ----
+
+# It knows none of the new flags and says nothing of what it can do. It may be sent nothing that it does not know,
+# whatever the program does and however long it runs.
+fn an_older_desktop() {
+    var c = begin();
+    setu_client_request_chords(c);
+    setu_client_request_clipboard(c);
+    ck("older: a title before there is a window waits", say(c, LONG), 0);
+    ck("older: a cursor too", setu_client_set_cursor(c, SETU_CURSOR_HAND), 0);
+    ck("older: nothing was sent for them", desk_serve(msg), 0);
+    ck("older: it can nothing yet", setu_client_can(c, SETU_CAP_CHORDS), 0);
+    desk_says(setu_surface_created(5));
+    ck("older: the first frame", setu_client_present(c, pix, 8, 8), 0);
+    ck("older: CREATE_SURFACE, ATTACH and COMMIT", desk_serve(msg), 3);
+    ck("older: with flags it passes over", d_create_flags,
+      SETU_SURF_FULL_KEYS | SETU_SURF_CLIPBOARD | SETU_SURF_CHORDS | SETU_SURF_CAPS);
+    ck("older: chords", setu_client_can(c, SETU_CAP_CHORDS), 0);
+    ck("older: titles", setu_client_can(c, SETU_CAP_TITLE), 0);
+    ck("older: cursors", setu_client_can(c, SETU_CAP_CURSOR), 0);
+    var i = 0;
+    while (i < 50) {
+        say(c, "another");
+        say(c, LONG);
+        setu_client_set_cursor(c, i % 4);
+        desk_focus(i % 2);
+        client_idle(c, msg);
+        client_idle(c, msg);
+        i = i + 1;
+    }
+    ck("older: fifty titles, cursors and focus changes later: nothing", desk_serve(msg), 0);
+    ck("older: another frame", setu_client_present(c, pix, 8, 8), 0);
+    ck("older: is two records", desk_serve(msg), 2);
+    ck("older: never one that it does not know", d_unknown, 0);
+    finish(c);
+    return 0;
+}
+
+# ---- a new desktop, and a client that asks for none of it ----
+
+fn an_older_client() {
+    var c = begin();
+    setu_client_request_keys(c);
+    desk_says(setu_surface_created(5));
+    ck("asks nothing: opens", setu_client_present(c, pix, 8, 8), 0);
+    desk_serve(msg);
+    ck("asks nothing: flags as ever", d_create_flags, SETU_SURF_FULL_KEYS);
+    # setu has a title, and nobody has asked the desktop whether it shows any.
+    ck("asks nothing: a title has nowhere to go", say(c, LONG), 1);
+    client_idle(c, msg);
+    ck("asks nothing: and is not sent", desk_serve(msg), 0);
+    finish(c);
+    return 0;
+}
+
+# What each request puts into CREATE_SURFACE's flags, by itself and with the others.
+fn what_is_asked_for() {
+    var c = begin();
+    setu_client_request_caps(c);
+    ck("asks: what the desktop can", load64(c + SETU_C_FLAGS), 32);
+    setu_client_request_theme(c);
+    ck("asks: and the theme", load64(c + SETU_C_FLAGS), 40);
+    finish(c);
+    c = begin();
+    setu_client_request_chords(c);
+    ck("asks: chords come with releases and the question", load64(c + SETU_C_FLAGS), 1 + 16 + 32);
+    setu_client_request_premultiplied(c);
+    ck("asks: and what was asked stays", load64(c + SETU_C_FLAGS), 1 + 2 + 16 + 32);
+    finish(c);
+    return 0;
+}
+
+# ---- what the desktop can, and when it says so ----
+
+fn what_it_can() {
+    var can = 0;
+    var c = 0;
+    while (can < 8) {
+        c = window(can);
+        ck("can: chords", setu_client_can(c, SETU_CAP_CHORDS), can & 1);
+        ck("can: titles", setu_client_can(c, SETU_CAP_TITLE), (can >> 1) & 1);
+        ck("can: cursors", setu_client_can(c, SETU_CAP_CURSOR), (can >> 2) & 1);
+        ck("can: two of them only with both", setu_client_can(c, SETU_CAP_TITLE | SETU_CAP_CURSOR), can >= 6);
+        # Only what it can is sent, and the rest is not owed for good.
+        ck("can: a title and", say(c, LONG), 1);
+        ck("can: a cursor go at once or not at all", setu_client_set_cursor(c, SETU_CURSOR_TEXT), 1);
+        client_idle(c, msg);
+        desk_serve(msg);
+        ck("can: the title came", d_titles, (can >> 1) & 1);
+        ck("can: the cursor came", d_cursors, (can >> 2) & 1);
+        ck("can: nothing is owed", load64(c + SETU_C_OWED), 0);
+        finish(c);
+        can = can + 1;
+    }
+    # A desktop that is newer still: bits that nobody here knows do no harm.
+    c = window(0 - 1);
+    ck("can: everything", setu_client_can(c, SETU_CAP_CHORDS | SETU_CAP_TITLE | SETU_CAP_CURSOR), 1);
+    # Said once more when the window is there, it is a message like any other and changes nothing.
+    var m[80];
+    desk_says(setu_caps_into(&m, 5, 0));
+    ck("can: late", setu_client_poll_input(c, msg), 1);
+    ck("can: is handed on", setu_msg_kind(msg), SETU_CAPS);
+    ck("can: and does not count", setu_client_can(c, SETU_CAP_TITLE), 1);
+    finish(c);
+    return 0;
+}
+
+# What comes ahead of SURFACE_CREATED, by the letters of `said`: t the theme, c what it can, x an answer that is none,
+# and e nothing more, ever. Returns what setu_client_open did.
+fn opened(said, client) {
+    var c = begin();
+    var m[80];
+    setu_client_request_caps(c);
+    setu_client_request_theme(c);
+    var i = 0;
+    var ends = 0;
+    while (load8(said + i) != 0) {
+        var s = load8(said + i);
+        if (s == 'c') { desk_says(setu_caps_into(&m, 5, SETU_CAP_TITLE | (i << 8))); }
+        if (s == 't') { desk_says(setu_theme_into(&m, 0, "shanta-light")); }
+        if (s == 'x') { desk_says(setu__close_into(&m, 5)); }
+        #ifndef CYRIUS_TARGET_AGNOS
+        # shutdown(SHUT_WR), which the stdlib has no name for: it still hears the question, and says nothing more.
+        if (s == 'e') { syscall(48, d_fd, 1); ends = 1; }
+        #endif
+        i = i + 1;
+    }
+    if (ends == 0) { desk_says(setu_surface_created(5)); }
+    var r = setu_client_open(c, 8, 8);
+    store64(client, c);
+    return r;
+}
+
+fn ahead_of_the_answer() {
+    var c = 0;
+    ck("ahead: what it can, then the theme", opened("ct", &c), 5);
+    ck("ahead: can", setu_client_can(c, SETU_CAP_TITLE), 1);
+    ck("ahead: theme", streq(setu_client_theme(c), "shanta-light"), 1);
+    finish(c);
+    ck("ahead: the theme, then what it can", opened("tc", &c), 5);
+    ck("ahead: can, behind", setu_client_can(c, SETU_CAP_TITLE), 1);
+    ck("ahead: theme, before", streq(setu_client_theme(c), "shanta-light"), 1);
+    finish(c);
+    ck("ahead: both twice", opened("tctc", &c), 5);
+    ck("ahead: the last word counts", load64(c + SETU_C_CAN), SETU_CAP_TITLE | (3 << 8));
+    finish(c);
+    ck("ahead: the theme alone", opened("t", &c), 5);
+    ck("ahead: then it can nothing", load64(c + SETU_C_CAN), 0);
+    finish(c);
+    ck("ahead: what it can, and then no answer to the question", opened("cx", &c), 0 - 8);
+    finish(c);
+    #ifndef CYRIUS_TARGET_AGNOS
+    ck("ahead: what it can, and then the end", opened("ce", &c), 0 - 6);
+    finish(c);
+    #endif
+    return 0;
+}
+
+# A title and a cursor that were set before there is a window go out behind the answer and ahead of the first frame.
+fn before_the_first_frame() {
+    var c = begin();
+    var m[80];
+    setu_client_request_caps(c);
+    ck("before: a title waits for the window", say(c, LONG), 0);
+    ck("before: and a cursor", setu_client_set_cursor(c, SETU_CURSOR_TEXT), 0);
+    ck("before: a poll does not send them", client_idle(c, msg), 0);
+    ck("before: nothing is on the way", desk_serve(msg), 0);
+    desk_says(setu_caps_into(&m, 5, SETU_CAP_TITLE | SETU_CAP_CURSOR));
+    desk_says(setu_surface_created(5));
+    ck("before: the first frame", setu_client_present(c, pix, 8, 8), 0);
+    desk_serve(msg);
+    ck("before: one frame", d_commits, 1);
+    ck("before: both came ahead of it", d_first, 3);
+    shows("before: the title", LONG);
+    ck("before: the cursor", d_cursor, SETU_CURSOR_TEXT);
+    finish(c);
+    return 0;
+}
+
+# ---- titles ----
+
+fn titles() {
+    var c = window(SETU_CAP_TITLE);
+    ck("title: goes at once", say(c, LONG), 1);
+    ck("title: in three pieces", desk_serve(msg), 3);
+    shows("title: whole", LONG);
+    var first = d_serial;
+    ck("title: under a serial", first > 0, 1);
+    ck("title: the same again", say(c, LONG), 1);
+    ck("title: sends nothing", desk_serve(msg), 0);
+    ck("title: a short one", say(c, "home"), 1);
+    ck("title: is one piece", desk_serve(msg), 1);
+    shows("title: short", "home");
+    ck("title: under another serial", d_serial != first, 1);
+    # The same length and another text, the same beginning and another length.
+    say(c, "hope"); desk_serve(msg);
+    shows("title: another of its length", "hope");
+    say(c, "hop"); desk_serve(msg);
+    shows("title: the beginning of the one before", "hop");
+    ck("title: none", setu_client_set_title(c, "", 0), 1);
+    ck("title: is said too", desk_serve(msg), 1);
+    shows("title: gone", "");
+    ck("title: a length below 0 is none, and the same again", setu_client_set_title(c, LONG, 0 - 5), 1);
+    ck("title: sends nothing either", desk_serve(msg), 0);
+    # The serials' end: the next one is 1, never 0.
+    store64(c + SETU_C_TITLE_S, 0x7FFFFFFE);
+    say(c, "last"); desk_serve(msg);
+    ck("title: the last serial", d_serial, 0x7FFFFFFF);
+    shows("title: under it", "last");
+    say(c, "first"); desk_serve(msg);
+    ck("title: and the first again", d_serial, 1);
+    shows("title: under that", "first");
+    finish(c);
+    # A window that never had a title does not say that it has none.
+    c = window(SETU_CAP_TITLE);
+    ck("title: none from the start", setu_client_set_title(c, "", 0), 1);
+    desk_focus(1);
+    client_idle(c, msg);
+    ck("title: says nothing", desk_serve(msg), 0);
+    finish(c);
+    return 0;
+}
+
+# `text`, `n` bytes, has to arrive as its first `want`.
+fn cut(what, c, text, n, want) {
+    setu_client_set_title(c, text, n);
+    desk_serve(msg);
+    ck(what, d_title_n, want);
+    ck(what, memeq(&d_title, text, want), 1);
+    return 0;
+}
+
+# A character of `long` bytes at `at`, among letters.
+fn with_character(t, at, long) {
+    memset(t, 'a', 256);
+    var lead = 0xC3;
+    if (long == 3) { lead = 0xE2; }
+    if (long == 4) { lead = 0xF0; }
+    store8(t + at, lead);
+    var i = 1;
+    while (i < long) { store8(t + at + i, 0x80 + i); i = i + 1; }
+    return t;
+}
+
+fn long_titles() {
+    var c = window(SETU_CAP_TITLE);
+    var t = alloc(256);
+    memset(t, 'x', 256);
+    cut("long: 127 bytes", c, t, 127, 127);
+    cut("long: 128 bytes", c, t, 128, 128);
+    cut("long: 129 bytes", c, t, 129, 128);
+    cut("long: 256 bytes", c, t, 256, 128);
+    # Every character that the end can fall into, and each that just fits.
+    var long = 2;
+    while (long <= 4) {
+        var at = 128 - long;
+        cut("long: a character that just fits", c, with_character(t, at, long), 200, 128);
+        while (at < 127) {
+            at = at + 1;
+            cut("long: a character that does not", c, with_character(t, at, long), 200, at);
+        }
+        cut("long: one that begins behind the end", c, with_character(t, 128, long), 200, 128);
+        long = long + 1;
+    }
+    # What is no text is still a title of some length and not none.
+    memset(t, 0x80, 256);
+    cut("long: bytes of no character", c, t, 200, 125);
+    # What the text is made of is not looked at here.
+    var i = 0;
+    while (i < 128) { store8(t + i, 255 - i * 2); i = i + 1; }
+    cut("long: any bytes, a 0 among them", c, t, 128, 128);
+    finish(c);
+    return 0;
+}
+
+# ---- the cursor ----
+
+fn cursors() {
+    var c = window(SETU_CAP_CURSOR);
+    ck("cursor: the arrow is what it has", setu_client_set_cursor(c, SETU_CURSOR_ARROW), 1);
+    ck("cursor: and says nothing", desk_serve(msg), 0);
+    var i = 1;
+    while (i <= 3) {
+        ck("cursor: each shape", setu_client_set_cursor(c, i), 1);
+        ck("cursor: is one record", desk_serve(msg), 1);
+        ck("cursor: that names it", d_cursor, i);
+        setu_client_set_cursor(c, i);
+        ck("cursor: and the same again none", desk_serve(msg), 0);
+        i = i + 1;
+    }
+    setu_client_set_cursor(c, SETU_CURSOR_ARROW);
+    ck("cursor: back to the arrow", desk_serve(msg), 1);
+    ck("cursor: is said", d_cursor, SETU_CURSOR_ARROW);
+    finish(c);
+    return 0;
+}
+
+# ---- the focus says it once more ----
+
+fn at_a_focus() {
+    var c = window(SETU_CAP_TITLE | SETU_CAP_CURSOR);
+    desk_focus(1);
+    client_idle(c, msg);
+    ck("focus: a window that said nothing says nothing", desk_serve(msg), 0);
+    setu_client_set_cursor(c, SETU_CURSOR_HAND);
+    desk_serve(msg);
+    desk_focus(1);
+    client_idle(c, msg);
+    ck("focus: the cursor alone", desk_serve(msg), 1);
+    ck("focus: again", d_cursors, 2);
+    setu_client_set_cursor(c, SETU_CURSOR_ARROW);
+    say(c, LONG);
+    desk_serve(msg);
+    var serial = d_serial;
+    desk_focus(0);
+    client_idle(c, msg);
+    ck("focus: losing it says nothing", desk_serve(msg), 0);
+    desk_focus(1);
+    ck("focus: told by a message", setu_client_poll_input(c, msg), 1);
+    ck("focus: which alone sends nothing", desk_serve(msg), 0);
+    ck("focus: then an idle poll", setu_client_poll_input(c, msg), 0);
+    ck("focus: sends all of it", desk_serve(msg), 4);
+    shows("focus: the title", LONG);
+    ck("focus: under another serial", d_serial != serial, 1);
+    ck("focus: and the arrow, because it was set once", d_cursor, SETU_CURSOR_ARROW);
+    client_idle(c, msg);
+    ck("focus: once", desk_serve(msg), 0);
+    # A title that was taken away stays away.
+    setu_client_set_title(c, "", 0);
+    desk_focus(1);
+    client_idle(c, msg);
+    desk_serve(msg);
+    shows("focus: none", "");
+    finish(c);
+    return 0;
+}
+
+# Of a title of four pieces and a cursor ahead of it, the first `gone` records never reach the desktop, which is how
+# agnos loses them. The window keeps what it showed, and the next focus puts it right.
+fn lost_on_the_way() {
+    var gone = 1;
+    while (gone <= 5) {
+        var c = window(SETU_CAP_TITLE | SETU_CAP_CURSOR);
+        say(c, "the page before");
+        desk_serve(msg);
+        store64(c + SETU_C_CURSOR, SETU_CURSOR_HAND);          # the two in one go
+        store64(c + SETU_C_OWED, SETU_OWE_CURSOR);
+        store64(c + SETU_C_SAID, SETU_OWE_CURSOR | SETU_OWE_TITLE);
+        var t[128];
+        memset(&t, 'n', 128);
+        setu_client_set_title(c, &t, 128);
+        var i = 0;
+        while (i < gone) { next_record(d_fd, msg); i = i + 1; }
+        ck("lost: the rest arrives", desk_serve(msg), 5 - gone);
+        ck("lost: no cursor", d_cursor, SETU_CURSOR_ARROW);
+        if (gone == 1) { ck("lost: a whole title behind it counts", d_title_n, 128); }
+        else { shows("lost: else the one before stays", "the page before"); }
+        var pieces = d_pieces;
+        setu_client_set_title(c, &t, 128);
+        client_idle(c, msg);
+        ck("lost: the program cannot know, and the same again is nothing new", desk_serve(msg), 0);
+        desk_focus(1);
+        client_idle(c, msg);
+        desk_serve(msg);
+        ck("lost: the next focus repairs the cursor", d_cursor, SETU_CURSOR_HAND);
+        ck("lost: and the title", d_title_n, 128);
+        ck("lost: with its own bytes", memeq(&d_title, &t, 128), 1);
+        ck("lost: in four pieces", d_pieces, pieces + 4);
+        finish(c);
+        gone = gone + 1;
+    }
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_AGNOS
+# The same with the channel's own loss: `more` records behind the title, and 64 are all it keeps.
+fn a_full_channel() {
+    var more = 58;
+    while (more <= 66) {
+        var c = window(SETU_CAP_TITLE);
+        say(c, "the page before");
+        desk_serve(msg);
+        say(c, LONG);                                          # three pieces
+        var m[80];
+        setu__commit_into(&m, 5);
+        var i = 0;
+        while (i < more) { setu_send(setu_client_fd(c), &m); i = i + 1; }
+        desk_serve(msg);
+        if (more <= 61) { shows("channel: with room, the new title", LONG); }
+        else { shows("channel: one piece dropped, the one before", "the page before"); }
+        ck("channel: 64 at most", d_commits <= 64, 1);
+        desk_focus(1);
+        client_idle(c, msg);
+        desk_serve(msg);
+        shows("channel: the next focus repairs it", LONG);
+        finish(c);
+        more = more + 1;
+    }
+    return 0;
+}
+#endif
+
+#ifndef CYRIUS_TARGET_AGNOS
+# ---- a desktop that reads nothing ----
+
+# Fill the client's side until there is no room for one record more. How many went in.
+fn fill(c) {
+    var m[80];
+    setu__attach_buf_into(&m, 5, 1, 1, 4, 1, 1);
+    ck("full: the filler is as long as a piece", setu_encoded_len(&m), FILLED);
+    var n = 0;
+    while (setu_send_now(setu_client_fd(c), &m) == 1) {
+        n = n + 1;
+        if (n > 100000) { return 0 - 1; }
+    }
+    return n;
+}
+
+# With room for `room` of a title's four pieces: the call comes back at once, the desktop never shows a part, and one
+# idle poll after it has read sends all of it, under a new serial.
+fn a_full_socket(room) {
+    var c = window(SETU_CAP_TITLE | SETU_CAP_CURSOR);
+    say(c, "the page before");
+    desk_serve(msg);
+    var filled = fill(c);
+    ck("full: the socket fills", filled > 8, 1);
+    var i = 0;
+    while (i < room) { ck("full: one is read", desk_take(msg), SETU_ATTACH); i = i + 1; }
+    var t[128];
+    memset(&t, 'n', 128);
+    var t0 = setu__now_ms();
+    ck("full: a title waits", setu_client_set_title(c, &t, 128), 0);
+    ck("full: polls do not help while nothing is read", client_idle(c, msg), 0);
+    ck("full: a cursor waits", setu_client_set_cursor(c, SETU_CURSOR_HAND), 0);
+    ck("full: nobody was held up", setu__now_ms() - t0 < 1000, 1);
+    var owed = load64(c + SETU_C_OWED);
+    ck("full: both are owed", owed, SETU_OWE_TITLE | SETU_OWE_CURSOR);
+    # The desktop reads at last, and what it finds of the title is only its beginning.
+    d_pieces = 0;
+    var got = desk_serve(msg);
+    ck("full: the fillers and what fitted", got, filled);
+    ck("full: which is so many pieces", d_pieces, room);
+    shows("full: the one before stays", "the page before");
+    var serial = d_serial;
+    ck("full: an idle poll", client_idle(c, msg), 0);
+    ck("full: sends the cursor and all four pieces", desk_serve(msg), 5);
+    ck("full: the title", memeq(&d_title, &t, 128), 1);
+    ck("full: all of it", d_title_n, 128);
+    ck("full: the cursor", d_cursor, SETU_CURSOR_HAND);
+    ck("full: under a new serial", d_serial != serial, 1);
+    ck("full: nothing is owed", load64(c + SETU_C_OWED), 0);
+    client_idle(c, msg);
+    ck("full: and nothing more comes", desk_serve(msg), 0);
+    finish(c);
+    return 0;
+}
+
+# A desktop that reads one record at a time while the client polls: the title comes in the end, once there is room for
+# all of it, and no half before.
+fn a_slow_desktop() {
+    var c = window(SETU_CAP_TITLE);
+    var filled = fill(c);
+    say(c, LONG);
+    var n = 0;
+    while (d_titles == 0 && n < 4 * filled) {
+        desk_take(msg);
+        if (n % 3 == 0) { client_idle(c, msg); }
+        n = n + 1;
+    }
+    ck("slow: one title", d_titles, 1);
+    shows("slow: whole", LONG);
+    client_idle(c, msg);
+    desk_serve(msg);
+    ck("slow: nothing is owed", load64(c + SETU_C_OWED), 0);
+    finish(c);
+    return 0;
+}
+
+# A buffer that a resize replaced waits until the desktop has read everything. What a focus has said once more is a
+# record that it has not read, and must not keep the buffer for a poll longer.
+fn a_replaced_buffer_goes_first() {
+    var c = window(SETU_CAP_TITLE);
+    say(c, LONG);
+    setu_client_present(c, pix, 8, 8);
+    var old = load64(c + SETU_C_BUFID);
+    setu_client_present(c, pix, 8, 4);
+    desk_serve(msg);
+    desk_focus(1);
+    client_idle(c, msg);
+    var some[4];
+    ck("replaced: gone at the first idle poll", setu_buf_read(old, &some, 4), 0 - 1);
+    ck("replaced: and the title said once more", desk_serve(msg), 3);
+    finish(c);
+    return 0;
+}
+
+fn a_desktop_that_is_gone() {
+    var c = window(SETU_CAP_TITLE | SETU_CAP_CURSOR);
+    end_close(d_fd);
+    ck("gone: a title stays", say(c, LONG), 0);
+    ck("gone: a cursor too", setu_client_set_cursor(c, SETU_CURSOR_TEXT), 0);
+    ck("gone: and the poll says why", setu_client_poll_input(c, msg), 0 - 6);
+    setu_client_close(c);
+    # Whoever reads this line was not ended by a signal.
+    return 0;
+}
+
+# ---- in which order a close happens ----
+
+#ifdef CYRIUS_ARCH_X86
+# The kernel raises SIGIO the moment a record arrives at an end that has O_ASYNC, and the client is this same process:
+# so the handler runs between the sending and the client's next instruction. What is there then was there when it was
+# sent.
+var a_buf = 0;                     # the client's buffer
+var a_records = 0;
+var a_there = 0;                   # records at whose arrival the buffer was still there
+fn on_record(): i64 {
+    a_records = a_records + 1;
+    var some[4];
+    if (setu_buf_read(a_buf, &some, 4) == 0) { a_there = a_there + 1; }
+    return 0;
+}
+
+# As in read_deadline_test.cyr: x86_64 needs a restorer, and the stdlib installs no handlers.
+fn on_sigio(): i64 {
+    var page = syscall(SYS_MMAP, 0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, 0 - 1, 0);
+    if (page <= 0) { return 0 - 1; }
+    store64(page, 0x050F0000000FB8);               # mov eax, 15; syscall
+    var act[32];
+    store64(&act, &on_record);
+    store64(&act + 8, 0x04000000);                 # SA_RESTORER
+    store64(&act + 16, page);
+    store64(&act + 24, 0);
+    return syscall(13, 29, &act, 0, 8);            # rt_sigaction(SIGIO)
+}
+
+fn close_says_so_first() {
+    if (on_sigio() != 0) {
+        var sk = "tell_test: SKIP the order of a close (no SIGIO handler: no executable page)\n";
+        sys_write(1, sk, strlen(sk));
+        return 0;
+    }
+    var c = window(0);
+    ck("order: a frame", setu_client_present(c, pix, 8, 8), 0);
+    desk_serve(msg);
+    a_buf = load64(c + SETU_C_BUFID);
+    ck("order: this process hears of a record", sys_fcntl(d_fd, 8, sys_getpid()), 0);          # F_SETOWN
+    ck("order: at that end", sys_fcntl(d_fd, 4, 0x2000 | O_NONBLOCK), 0);                      # F_SETFL, O_ASYNC
+    setu_client_present(c, pix, 8, 8);
+    ck("order: the ATTACH and the COMMIT", a_records, 2);
+    a_records = 0;
+    a_there = 0;
+    setu_client_close(c);
+    ck("order: a close is one record more", a_records >= 1, 1);
+    ck("order: and the buffer was still there", a_there, 1);
+    var some[4];
+    ck("order: now it is not", setu_buf_read(a_buf, &some, 4), 0 - 1);
+    signal_default(29);
+    desk_serve(msg);
+    ck("order: the record", d_closed, 5);
+    end_close(d_fd);
+    return 0;
+}
+#endif
+
+fn a_close_that_has_no_room() {
+    var c = window(0);
+    var filled = fill(c);
+    var t0 = setu__now_ms();
+    setu_client_close(c);
+    ck("close, full: at once", setu__now_ms() - t0 < 1000, 1);
+    ck("close, full: what was sent arrives", desk_serve(msg), filled);
+    ck("close, full: and it is not said", d_closed, 0);
+    ck("close, full: but seen", desk_take(msg), 0 - 1);
+    end_close(d_fd);
+    return 0;
+}
+#endif
+
+# ---- the close ----
+
+fn closes() {
+    # With a frame that nobody has read yet: the frame, the close, the end. In this order.
+    var c = window(0);
+    ck("close: a frame", setu_client_present(c, pix, 8, 8), 0);
+    var buf = load64(c + SETU_C_BUFID);
+    setu_client_close(c);
+    ck("close: the ATTACH", desk_take(msg), SETU_ATTACH);
+    ck("close: the COMMIT", desk_take(msg), SETU_COMMIT);
+    ck("close: the SETU_CLOSE", desk_take(msg), SETU_CLOSE);
+    ck("close: for its own window", d_closed, 5);
+    ck("close: then the end", desk_take(msg), 0 - 1);
+    var some[4];
+    ck("close: the buffer is gone", setu_buf_read(buf, &some, 4) != 0, 1);
+    end_close(d_fd);
+
+    # A client that never had a window has none to close.
+    c = begin();
+    setu_client_close(c);
+    ck("close: no window, nothing said", desk_take(msg), 0 - 1);
+    end_close(d_fd);
+
+    # With keys that the program did not read any more.
+    c = window(0);
+    desk_focus(1);
+    desk_focus(0);
+    setu_client_close(c);
+    ck("close, unread keys: still said", desk_take(msg), SETU_CLOSE);
+    ck("close, unread keys: then the end", desk_take(msg), 0 - 1);
+    end_close(d_fd);
+
+    # After the desktop has gone, and after it has asked for the close itself.
+    c = window(0);
+    end_close(d_fd);
+    ck("close: a desktop that has gone", setu_client_close(c), 0);
+    c = window(0);
+    desk_says(setu_close(5));
+    ck("close: asked for", setu_client_poll_input(c, msg), 1);
+    ck("close: by a message", setu_msg_kind(msg), SETU_CLOSE);
+    setu_client_close(c);
+    ck("close: is answered with one", desk_take(msg), SETU_CLOSE);
+    end_close(d_fd);
+    return 0;
+}
+
+# The record of a client that setu_client_connect made holds nothing yet of all this. (One of both_ends' is zeroed
+# here.)
+fn a_fresh_client() {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var path = "/tmp/setu-tell-test.sock";
+    var sfd = setu_listen(path);
+    var c = setu_client_connect(path);
+    ck("fresh: connected", c != 0, 1);
+    if (c != 0) {
+        var i = SETU_C_FD + 8;
+        var set = 0;
+        while (i < SETU_C_SZ) { if (load8(c + i) != 0) { set = set + 1; } i = i + 1; }
+        ck("fresh: nothing is set but the connection", set, 0);
+        setu_client_close(c);
+    }
+    sys_close(sfd);
+    sys_unlinkat(AT_FDCWD, path, 0);
+    #endif
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    pix = alloc(256);
+    memset(pix, 0x40, 256);
+    msg = setu_msg_new();
+    var fd = 0;
+    var c = both_ends(&fd);
+    if (c == 0) { sys_write(1, "tell_test: FAIL no connection to test over\n", 43); return 1; }
+    setu_client_close(c);
+    end_close(fd);
+
+    a_fresh_client();
+    an_older_desktop();
+    an_older_client();
+    what_is_asked_for();
+    what_it_can();
+    ahead_of_the_answer();
+    before_the_first_frame();
+    titles();
+    long_titles();
+    cursors();
+    at_a_focus();
+    lost_on_the_way();
+    #ifdef CYRIUS_TARGET_AGNOS
+    a_full_channel();
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var room = 0;
+    while (room <= 3) { a_full_socket(room); room = room + 1; }
+    a_slow_desktop();
+    a_replaced_buffer_goes_first();
+    a_desktop_that_is_gone();
+    a_close_that_has_no_room();
+    #ifdef CYRIUS_ARCH_X86
+    close_says_so_first();
+    #endif
+    #endif
+    closes();
+    if (fails != 0) { sys_write(1, "tell_test: FAILED\n", 18); if (fails > 255) { return 255; } return fails; }
+    var ok = "tell_test: PASS (an older desktop is sent nothing new; a new one the title and the cursor, before the\n";
+    sys_write(1, ok, strlen(ok));
+    var ok2 = "  first frame, when there is room again and at a focus; a close is said first; nothing ever waits)\n";
+    sys_write(1, ok2, strlen(ok2));
+    return 0;
+}
+
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();
